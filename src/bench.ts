@@ -18,13 +18,11 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import * as YAML from "yaml";
-import { parseConfig, type OpenReviewConfig } from "./config.js";
-import { templateContextFor, resolveExtends, mergeConfigs, parseConfigLoose } from "./templates.js";
+import { type OpenReviewConfig } from "./config.js";
 import { resolveKeysFromEnv, runAgentWithFallback, resolveDottedProvider, assertProviderRefs, type Finding, type AgentOutcome } from "./providers.js";
 import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex } from "./context.js";
-import { runPooled } from "./main.js";
+import { runPooled, loadConfig } from "./main.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity,
@@ -33,16 +31,6 @@ import {
 type AgentRecord = { review: string; agent: string; provider: string; outcome: AgentOutcome; seconds: number; error?: string };
 type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[] };
 type RunFile = { config: string; startedAt: string; cases: CaseRun[] };
-
-async function loadConfig(path: string): Promise<OpenReviewConfig> {
-  const raw = YAML.parse(await readFile(path, "utf8"));
-  const loose = parseConfigLoose(raw);
-  const entries = (loose.extends as string[] | undefined) ?? [];
-  if (entries.length === 0) return parseConfig(raw);
-  const { merged } = await resolveExtends(entries, templateContextFor(path, process.env as any));
-  const { extends: _ignored, ...top } = loose;
-  return parseConfig(mergeConfigs(merged, top) as unknown);
-}
 
 async function loadCases(dir: string, only: string[]): Promise<{ c: BenchCase; dir: string }[]> {
   if (!existsSync(dir)) throw new Error(`No cases directory at ${dir}`);
@@ -166,7 +154,7 @@ async function main() {
   if (values.replay) {
     run = JSON.parse(await readFile(values.replay, "utf8"));
   } else {
-    const config = await loadConfig(values.config!);
+    const { config } = await loadConfig(values.config!, true);
     assertProviderRefs(config);
     const sessionId = `bench-${Date.now()}`;
     run = { config: values.config!, startedAt: new Date().toISOString(), cases: [] };
