@@ -643,6 +643,10 @@ describe("agentBallots", () => {
     assert.equal(combineBallots(ballots, "majority"), "approve");
     assert.equal(combineBallots(ballots, "any"), "request_changes");
   });
+  it("does not split a padded agent name into a second ballot", () => {
+    const b = agentBallots([" a "], [F(" a ")], "request_changes", "high");
+    assert.deepEqual([...b.entries()], [["a", "request_changes"]]);
+  });
   it("counts a merged finding for each source agent and keeps unlisted finders", () => {
     const b = agentBallots(["a"], [F("a+b")], "request_changes", "high");
     assert.equal(b.get("a"), "request_changes");

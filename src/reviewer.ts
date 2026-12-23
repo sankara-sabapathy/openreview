@@ -376,7 +376,9 @@ export function agentBallots<T extends { agent: string; severity: "high" | "medi
   minSeverity: "suggestion" | "medium" | "high"
 ): Map<string, Verdict> {
   const byAgent = groupByAgent(findings);
-  const names = [...new Set([...voters, ...byAgent.keys()])];
+  // Trimmed like groupByAgent trims finding attributions, or " a" and "a"
+  // would be two ballots, one of them an empty approve.
+  const names = [...new Set([...voters.map((v) => v.trim()).filter(Boolean), ...byAgent.keys()])];
   return new Map(names.map((n) => [n, decideReviewVerdict(mode, minSeverity, byAgent.get(n) ?? [])] as const));
 }
 

@@ -400,6 +400,12 @@ describe("extractReviewJson nested in non-JSON braces", () => {
     const r = extractReviewJson('Plan {step one: emit {"findings":[{"file":"a.ts","comment":"bug"}]}} end');
     assert.deepEqual(r?.findings, [{ file: "a.ts", comment: "bug" }]);
   });
+  it("prefers a later top-level answer over a sample nested in prose", () => {
+    const r = extractReviewJson(
+      'Format {like: {"findings":[{"file":"x","comment":"sample"}]}} then\n{"findings":[{"file":"a.ts","comment":"real"}]}'
+    );
+    assert.deepEqual(r?.findings, [{ file: "a.ts", comment: "real" }]);
+  });
 });
 
 describe("opencode-base-url input", () => {

@@ -46460,24 +46460,29 @@ function extractReviewJson(raw) {
     //    carries a findings array. Lazy on purpose: a 130k-token reasoning trace
     //    holds thousands of `{...}` fragments from quoted code, and materializing
     //    them all (let alone parsing each) is what made this fail on a live run.
-    const scan = balancedObjects(cleaned);
-    let step = scan.next();
-    while (!step.done) {
-        const cand = step.value;
-        // Cheap pre-filter: only a region mentioning findings is parsed, and only
-        // an unparseable one of those is searched inside (bounded re-scan).
-        if (!cand.includes("findings")) {
-            step = scan.next(false);
-            continue;
-        }
+    const found = scanForFindings(cleaned);
+    if (found)
+        return found;
+    // 3. Tolerate a differently-shaped object rather than losing the response.
+    return direct;
+}
+/** First top-level balanced object carrying findings. A region that is
+ * balanced but not JSON (prose like `{plan: {"findings":[...]}}`) is searched
+ * inside, but only as a fallback: a later top-level object wins, so a sample
+ * quoted in the model's reasoning never preempts its final answer. */
+function scanForFindings(s, depth = 0) {
+    let fallback = null;
+    for (const cand of balancedObjects(s)) {
+        if (!cand.includes("findings"))
+            continue; // cheap pre-filter
         const parsed = tryParse(cand);
         const found = pickFindings(parsed);
         if (found)
             return found;
-        step = scan.next(parsed === null);
+        if (parsed === null && fallback === null && depth < 3)
+            fallback = scanForFindings(cand.slice(1, -1), depth + 1);
     }
-    // 3. Tolerate a differently-shaped object rather than losing the response.
-    return direct;
+    return fallback;
 }
 /** A model's answer is not always `{"findings": [...]}` at the top level — it
  * can be `{"analysis": "...", "result": {"findings": [...]}}`. Look a couple of
@@ -46562,13 +46567,8 @@ function* balancedObjects(s, maxScan = 4_000_000) {
             i++;
             continue;
         }
-        const cand = s.slice(i, end + 1);
-        const resumeInside = yield cand;
-        // Nested objects sit inside the candidate just yielded. When the caller
-        // could not use it (prose like `{plan: {"findings":[...]}}` is balanced
-        // but not JSON), step inside it instead of skipping the whole region,
-        // or the real findings object nested in it is never reached.
-        i = resumeInside === true ? i + 1 : end + 1;
+        yield s.slice(i, end + 1);
+        i = end + 1; // nested objects are inside the candidate (see scanForFindings)
     }
 }
 
@@ -46905,7 +46905,9 @@ function groupByAgent(findings) {
  */
 function agentBallots(voters, findings, mode, minSeverity) {
     const byAgent = groupByAgent(findings);
-    const names = [...new Set([...voters, ...byAgent.keys()])];
+    // Trimmed like groupByAgent trims finding attributions, or " a" and "a"
+    // would be two ballots, one of them an empty approve.
+    const names = [...new Set([...voters.map((v) => v.trim()).filter(Boolean), ...byAgent.keys()])];
     return new Map(names.map((n) => [n, decideReviewVerdict(mode, minSeverity, byAgent.get(n) ?? [])]));
 }
 const ESCALATE_TO = {
