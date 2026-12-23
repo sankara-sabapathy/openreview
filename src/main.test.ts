@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runPooled, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings } from "./main.js";
+import { runPooled, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode } from "./main.js";
 
 describe("runPooled (issue #51)", () => {
   it("preserves result order regardless of completion order", async () => {
@@ -297,5 +297,20 @@ describe("loadConfig explicit path (issue #58d)", () => {
   it("fails hard when an explicit config-path names nothing", async () => {
     const missing = join(tmpdir(), "openreview-no-such-config-xyz.yml");
     await assert.rejects(() => loadConfig(missing, true), /not falling back/);
+  });
+});
+
+describe("checkoutHasPrCode", () => {
+  it("pull_request always reviews against its merge checkout", () => {
+    assert.equal(checkoutHasPrCode("pull_request", "merge-sha", "head-sha"), true);
+  });
+  it("a /review comment on the default-branch checkout skips full files", () => {
+    assert.equal(checkoutHasPrCode("issue_comment", "main-sha", "head-sha"), false);
+  });
+  it("a /review comment with the PR head checked out keeps them", () => {
+    assert.equal(checkoutHasPrCode("issue_comment", "head-sha", "head-sha"), true);
+  });
+  it("an unknown local HEAD keeps the old behavior", () => {
+    assert.equal(checkoutHasPrCode("issue_comment", null, "head-sha"), true);
   });
 });

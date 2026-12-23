@@ -175,6 +175,33 @@ describe("createInlineReview (issue #53)", () => {
     rest: { pulls: { createReview: async (p: any) => { calls.review = p; } } },
   }) as any;
 
+  it("falls back to a COMMENT review when GitHub refuses APPROVE", async () => {
+    const events: string[] = [];
+    const octo = {
+      rest: {
+        pulls: {
+          createReview: async (p: any) => {
+            events.push(p.event);
+            if (p.event !== "COMMENT")
+              throw Object.assign(new Error("GitHub Actions is not permitted to approve pull requests."), { status: 422 });
+          },
+        },
+      },
+    } as any;
+    const res = await createInlineReview(octo, "o", "r", 1, "sha", "approve", [{ file: "src/a.ts", line: 12, comment: "nit" }], ranges);
+    assert.deepEqual(events, ["APPROVE", "COMMENT"]);
+    assert.equal(res.posted, 1);
+  });
+
+  it("does not retry a non-422 failure or a failed COMMENT", async () => {
+    let calls = 0;
+    const octo = {
+      rest: { pulls: { createReview: async () => { calls++; throw Object.assign(new Error("boom"), { status: 422 }); } } },
+    } as any;
+    await assert.rejects(createInlineReview(octo, "o", "r", 1, "sha", "comment", [{ file: "src/a.ts", line: 12, comment: "x" }], ranges));
+    assert.equal(calls, 1);
+  });
+
   it("a bogus path/line never drops the good findings", async () => {
     const calls: any = {};
     const res = await createInlineReview(

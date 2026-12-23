@@ -27,7 +27,10 @@ export function matchGlob(path: string, pattern: string): boolean {
       // split/join (not sequential replaces): substituting `**` -> `.*` first
       // would let the single-star pass rewrite the `*` inside that `.*`.
       .split("**")
-      .map((part) => part.replace(/\*/g, "[^/]*"))
+      // `?` is one character within a segment. Left unescaped it reached the
+      // RegExp as a quantifier: `src/?.ts` threw "Nothing to repeat" and
+      // crashed the whole run, and `a?b` matched `b`.
+      .map((part) => part.replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]"))
       .join(".*");
     rx += `(?:${body})`;
     if (!last) rx += "/";
@@ -356,6 +359,27 @@ export function groupByAgent<T extends { agent: string }>(findings: T[]): Map<st
     }
   }
   return by;
+}
+
+/**
+ * One verdict per agent that reviewed (issue #56a). Every voter gets a
+ * ballot, including agents that reported nothing: a clean look is an
+ * approving ballot. Building ballots from groupByAgent alone left those
+ * agents out, so `strategy: all` and `majority` only ever counted agents
+ * that found something, and one agent's finding decided the review.
+ * Agents named on findings but missing from `voters` still vote.
+ */
+export function agentBallots<T extends { agent: string; severity: "high" | "medium" | "suggestion" }>(
+  voters: string[],
+  findings: T[],
+  mode: Verdict,
+  minSeverity: "suggestion" | "medium" | "high"
+): Map<string, Verdict> {
+  const byAgent = groupByAgent(findings);
+  // Trimmed like groupByAgent trims finding attributions, or " a" and "a"
+  // would be two ballots, one of them an empty approve.
+  const names = [...new Set([...voters.map((v) => v.trim()).filter(Boolean), ...byAgent.keys()])];
+  return new Map(names.map((n) => [n, decideReviewVerdict(mode, minSeverity, byAgent.get(n) ?? [])] as const));
 }
 
 const ESCALATE_TO: Record<string, "high" | "medium" | "suggestion"> = {

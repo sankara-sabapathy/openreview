@@ -484,7 +484,7 @@ async function callOpenAICompatible(opts: {
   }
 }
 
-function kindDefaults(kind: string | undefined): {
+function kindDefaults(kind: string | undefined, opencodeBaseUrl = ""): {
   protocol: ProviderProtocol;
   baseUrl: string;
 } {
@@ -495,7 +495,10 @@ function kindDefaults(kind: string | undefined): {
       return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
     case "opencode":
     case "openai-compatible":
-      return { protocol: "openai-chat", baseUrl: "https://opencode.ai/zen/go/v1" };
+      // The `opencode-base-url` action input (e.g. Zen pay-as-you-go) used to
+      // be read and then ignored: every opencode provider without its own
+      // base_url went to the Go endpoint.
+      return { protocol: "openai-chat", baseUrl: opencodeBaseUrl || "https://opencode.ai/zen/go/v1" };
     default:
       return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
   }
@@ -570,7 +573,7 @@ export function resolveProvider(
   env: NodeJS.ProcessEnv,
   sessionId: string
 ): ResolvedProvider {
-  const def = kindDefaults(provider.kind);
+  const def = kindDefaults(provider.kind, keys.opencodeBaseUrl);
   const protocol = provider.protocol ?? def.protocol;
   const baseUrl = provider.base_url ?? def.baseUrl;
   const endpointPath =
@@ -670,7 +673,7 @@ export function retryBackoffMs(lastError: string, attempt: number): number {
  * same model will not recover within a run, so retries are skipped and a
  * fallback model (when configured) is tried instead. */
 export function isModelLevelError(message: string): boolean {
-  return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported)|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(
+  return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported|included)|isn't included|is not included|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(
     message
   );
 }
@@ -1179,13 +1182,26 @@ export function extractReviewJson(raw: string): { findings?: any[]; [k: string]:
   //    carries a findings array. Lazy on purpose: a 130k-token reasoning trace
   //    holds thousands of `{...}` fragments from quoted code, and materializing
   //    them all (let alone parsing each) is what made this fail on a live run.
-  for (const cand of balancedObjects(cleaned)) {
-    if (!cand.includes("findings")) continue; // cheap pre-filter
-    const found = pickFindings(tryParse(cand));
-    if (found) return found;
-  }
+  const found = scanForFindings(cleaned);
+  if (found) return found;
   // 3. Tolerate a differently-shaped object rather than losing the response.
   return direct;
+}
+
+/** First top-level balanced object carrying findings. A region that is
+ * balanced but not JSON (prose like `{plan: {"findings":[...]}}`) is searched
+ * inside, but only as a fallback: a later top-level object wins, so a sample
+ * quoted in the model's reasoning never preempts its final answer. */
+function scanForFindings(s: string, depth = 0): { findings: any[]; [k: string]: any } | null {
+  let fallback: { findings: any[]; [k: string]: any } | null = null;
+  for (const cand of balancedObjects(s)) {
+    if (!cand.includes("findings")) continue; // cheap pre-filter
+    const parsed = tryParse(cand);
+    const found = pickFindings(parsed);
+    if (found) return found;
+    if (parsed === null && fallback === null && depth < 3) fallback = scanForFindings(cand.slice(1, -1), depth + 1);
+  }
+  return fallback;
 }
 
 /** A model's answer is not always `{"findings": [...]}` at the top level — it
@@ -1266,6 +1282,6 @@ function* balancedObjects(s: string, maxScan = 4_000_000): Generator<string> {
       continue;
     }
     yield s.slice(i, end + 1);
-    i = end + 1; // nested objects are inside the candidate we just yielded
+    i = end + 1; // nested objects are inside the candidate (see scanForFindings)
   }
 }

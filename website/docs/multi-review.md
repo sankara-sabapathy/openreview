@@ -39,7 +39,7 @@ global_verdict:
   `any` = most severe ballot wins (identical to the old pooled behavior), `all` = unanimous to escalate, `majority` =
   median ballot (even-count ties break toward more severe). A finding the synthesizer merged from
   several agents counts in each contributing agent's ballot; one it added itself
-  counts under `main`; a dismissed one counts nowhere. Opt-in `verdict.consensus_escalation` escalates a finding confirmed by 2+ agents one severity before the ballots are counted.
+  counts under `main`; a dismissed one counts nowhere. Every agent that reviewed votes, including one that found nothing (an `approve` ballot), so with three agents and one high finding `all` and `majority` approve while `any` requests changes. Skipped or failed agents cast no ballot. Opt-in `verdict.consensus_escalation` escalates a finding confirmed by 2+ agents one severity before the ballots are counted.
 - **`if_paths` scopes the diff, not just the trigger.** A review only receives
   patches for files matching its own `if_paths`, and its prompt ends with a note
   saying how many of the in-scope files were withheld:

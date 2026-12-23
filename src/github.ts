@@ -631,7 +631,7 @@ export async function createInlineReview(
   // lost with it. Invalid entries never reach the API; the caller reports
   // the dropped count on the sticky instead of failing silently.
   let dropped = 0;
-  const comments = [];
+  const comments: { path: string; line: number; body: string }[] = [];
   const fileLevel: { file: string; comment: string; suggestion?: string }[] = [];
   // No early exit at the 20-comment cap: the loop must still collect later
   // file-level notes and count later drops, or the sticky understates what
@@ -677,10 +677,24 @@ export async function createInlineReview(
       }
     }
   }
-  await octokit.rest.pulls.createReview({
-    owner, repo, pull_number: pullNumber, commit_id: commitSha, event: event as any,
-    body,
-    comments: comments.slice(0, 20) as any,
-  });
+  const post = (ev: string) =>
+    octokit.rest.pulls.createReview({
+      owner, repo, pull_number: pullNumber, commit_id: commitSha, event: ev as any,
+      body,
+      comments: comments.slice(0, 20) as any,
+    });
+  try {
+    await post(event);
+  } catch (e) {
+    // GitHub refuses APPROVE from the Actions token unless the repo enables
+    // "Allow GitHub Actions to create and approve pull requests" (off by
+    // default), and refuses APPROVE/REQUEST_CHANGES on the token owner's own
+    // PR. Either 422 used to lose every inline comment. The verdict still
+    // lives in the sticky and the action outputs, so post the comments as a
+    // plain COMMENT review instead.
+    const status = (e as { status?: number }).status;
+    if (event === "COMMENT" || status !== 422) throw e;
+    await post("COMMENT");
+  }
   return { posted: comments.length, dropped };
 }

@@ -37,8 +37,15 @@ export function templateContextFor(configPath: string, env: NodeJS.ProcessEnv): 
 }
 
 function parsePartial(raw: unknown): PartialConfig {
-  // Templates are full-shaped configs; validate loosely here, strictly after merge.
-  return OpenReviewConfig.deepPartial().parse(raw) as PartialConfig;
+  // Templates are full-shaped configs; validate loosely here, strictly after
+  // merge. Return only the keys the file actually wrote: the parsed value
+  // carries every schema default for `defaults` and `global_verdict`
+  // (deepPartial does not reach inside `.default({})`), so a child that set
+  // one key there used to reset everything its templates set (e.g. extending
+  // openreview/frugal and adding `defaults.ignore` put max_diff_chars back to
+  // 80000). Defaults are applied once, by the strict parse after the merge.
+  OpenReviewConfig.deepPartial().parse(raw);
+  return (raw ?? {}) as PartialConfig;
 }
 
 export type { PartialConfig };
