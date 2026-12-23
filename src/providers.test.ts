@@ -18,6 +18,8 @@ import {
   normalizeConfidence,
   findingSchema,
   SUGGESTION_CAP,
+  extractReviewJson,
+  resolveProvider,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { hasNestedQuantifier } from "./config.js";
@@ -390,6 +392,35 @@ describe("extractFindingsJson (issue #54)", () => {
   });
   it("keeps a legitimately empty findings array", () => {
     has(extractFindingsJson('{"findings":[]}'));
+  });
+});
+
+describe("extractReviewJson nested in non-JSON braces", () => {
+  it("finds a findings object inside a balanced prose region", () => {
+    const r = extractReviewJson('Plan {step one: emit {"findings":[{"file":"a.ts","comment":"bug"}]}} end');
+    assert.deepEqual(r?.findings, [{ file: "a.ts", comment: "bug" }]);
+  });
+  it("prefers a later top-level answer over a sample nested in prose", () => {
+    const r = extractReviewJson(
+      'Format {like: {"findings":[{"file":"x","comment":"sample"}]}} then\n{"findings":[{"file":"a.ts","comment":"real"}]}'
+    );
+    assert.deepEqual(r?.findings, [{ file: "a.ts", comment: "real" }]);
+  });
+});
+
+describe("opencode-base-url input", () => {
+  const keys = { anthropicApiKey: "", openaiApiKey: "", opencodeApiKey: "k", opencodeBaseUrl: "https://opencode.ai/zen/v1", githubToken: "" };
+  const cfg = parseConfig({
+    version: 1,
+    providers: { oc: { kind: "opencode", model: "m" }, pinned: { kind: "opencode", model: "m", base_url: "https://x/v1" } },
+    reviews: [{ id: "r", main: { provider: "oc", instructions: "i" } }],
+  });
+  it("is the default base for kind: opencode", () => {
+    assert.equal(resolveProvider(cfg.providers.oc, keys, {}, "s").baseUrl, "https://opencode.ai/zen/v1");
+  });
+  it("never overrides an explicit base_url, and falls back to Go when empty", () => {
+    assert.equal(resolveProvider(cfg.providers.pinned, keys, {}, "s").baseUrl, "https://x/v1");
+    assert.equal(resolveProvider(cfg.providers.oc, { ...keys, opencodeBaseUrl: "" }, {}, "s").baseUrl, "https://opencode.ai/zen/go/v1");
   });
 });
 

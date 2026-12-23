@@ -40272,6 +40272,8 @@ var github = __nccwpck_require__(3228);
 const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs/promises");
 ;// CONCATENATED MODULE: external "node:fs"
 const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
+;// CONCATENATED MODULE: external "node:child_process"
+const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
 // EXTERNAL MODULE: ./node_modules/yaml/dist/index.js
 var dist = __nccwpck_require__(8815);
 ;// CONCATENATED MODULE: ./node_modules/zod/v3/helpers/util.js
@@ -45237,8 +45239,15 @@ function templateContextFor(configPath, env) {
     };
 }
 function parsePartial(raw) {
-    // Templates are full-shaped configs; validate loosely here, strictly after merge.
-    return OpenReviewConfig.deepPartial().parse(raw);
+    // Templates are full-shaped configs; validate loosely here, strictly after
+    // merge. Return only the keys the file actually wrote: the parsed value
+    // carries every schema default for `defaults` and `global_verdict`
+    // (deepPartial does not reach inside `.default({})`), so a child that set
+    // one key there used to reset everything its templates set (e.g. extending
+    // openreview/frugal and adding `defaults.ignore` put max_diff_chars back to
+    // 80000). Defaults are applied once, by the strict parse after the merge.
+    OpenReviewConfig.deepPartial().parse(raw);
+    return (raw ?? {});
 }
 function parseConfigLoose(raw) {
     return parsePartial(raw);
@@ -45879,7 +45888,7 @@ async function callOpenAICompatible(opts) {
         clearTimeout(timer);
     }
 }
-function kindDefaults(kind) {
+function kindDefaults(kind, opencodeBaseUrl = "") {
     switch (kind) {
         case "anthropic":
             return { protocol: "anthropic-messages", baseUrl: "https://api.anthropic.com" };
@@ -45887,7 +45896,10 @@ function kindDefaults(kind) {
             return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
         case "opencode":
         case "openai-compatible":
-            return { protocol: "openai-chat", baseUrl: "https://opencode.ai/zen/go/v1" };
+            // The `opencode-base-url` action input (e.g. Zen pay-as-you-go) used to
+            // be read and then ignored: every opencode provider without its own
+            // base_url went to the Go endpoint.
+            return { protocol: "openai-chat", baseUrl: opencodeBaseUrl || "https://opencode.ai/zen/go/v1" };
         default:
             return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
     }
@@ -45943,7 +45955,7 @@ function assertProviderRefs(config) {
     }
 }
 function resolveProvider(provider, keys, env, sessionId) {
-    const def = kindDefaults(provider.kind);
+    const def = kindDefaults(provider.kind, keys.opencodeBaseUrl);
     const protocol = provider.protocol ?? def.protocol;
     const baseUrl = provider.base_url ?? def.baseUrl;
     const endpointPath = provider.endpoint_path ??
@@ -46036,7 +46048,7 @@ function retryBackoffMs(lastError, attempt) {
  * same model will not recover within a run, so retries are skipped and a
  * fallback model (when configured) is tried instead. */
 function isModelLevelError(message) {
-    return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported)|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(message);
+    return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported|included)|isn't included|is not included|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(message);
 }
 /** Auth errors: the key is shared along a fallback chain, so another model
  * would fail the same way. */
@@ -46443,15 +46455,29 @@ function extractReviewJson(raw) {
     //    carries a findings array. Lazy on purpose: a 130k-token reasoning trace
     //    holds thousands of `{...}` fragments from quoted code, and materializing
     //    them all (let alone parsing each) is what made this fail on a live run.
-    for (const cand of balancedObjects(cleaned)) {
-        if (!cand.includes("findings"))
-            continue; // cheap pre-filter
-        const found = pickFindings(tryParse(cand));
-        if (found)
-            return found;
-    }
+    const found = scanForFindings(cleaned);
+    if (found)
+        return found;
     // 3. Tolerate a differently-shaped object rather than losing the response.
     return direct;
+}
+/** First top-level balanced object carrying findings. A region that is
+ * balanced but not JSON (prose like `{plan: {"findings":[...]}}`) is searched
+ * inside, but only as a fallback: a later top-level object wins, so a sample
+ * quoted in the model's reasoning never preempts its final answer. */
+function scanForFindings(s, depth = 0) {
+    let fallback = null;
+    for (const cand of balancedObjects(s)) {
+        if (!cand.includes("findings"))
+            continue; // cheap pre-filter
+        const parsed = tryParse(cand);
+        const found = pickFindings(parsed);
+        if (found)
+            return found;
+        if (parsed === null && fallback === null && depth < 3)
+            fallback = scanForFindings(cand.slice(1, -1), depth + 1);
+    }
+    return fallback;
 }
 /** A model's answer is not always `{"findings": [...]}` at the top level — it
  * can be `{"analysis": "...", "result": {"findings": [...]}}`. Look a couple of
@@ -46537,7 +46563,7 @@ function* balancedObjects(s, maxScan = 4_000_000) {
             continue;
         }
         yield s.slice(i, end + 1);
-        i = end + 1; // nested objects are inside the candidate we just yielded
+        i = end + 1; // nested objects are inside the candidate (see scanForFindings)
     }
 }
 
@@ -46572,7 +46598,10 @@ function matchGlob(path, pattern) {
             // split/join (not sequential replaces): substituting `**` -> `.*` first
             // would let the single-star pass rewrite the `*` inside that `.*`.
             .split("**")
-            .map((part) => part.replace(/\*/g, "[^/]*"))
+            // `?` is one character within a segment. Left unescaped it reached the
+            // RegExp as a quantifier: `src/?.ts` threw "Nothing to repeat" and
+            // crashed the whole run, and `a?b` matched `b`.
+            .map((part) => part.replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]"))
             .join(".*");
         rx += `(?:${body})`;
         if (!last)
@@ -46860,6 +46889,21 @@ function groupByAgent(findings) {
         }
     }
     return by;
+}
+/**
+ * One verdict per agent that reviewed (issue #56a). Every voter gets a
+ * ballot, including agents that reported nothing: a clean look is an
+ * approving ballot. Building ballots from groupByAgent alone left those
+ * agents out, so `strategy: all` and `majority` only ever counted agents
+ * that found something, and one agent's finding decided the review.
+ * Agents named on findings but missing from `voters` still vote.
+ */
+function agentBallots(voters, findings, mode, minSeverity) {
+    const byAgent = groupByAgent(findings);
+    // Trimmed like groupByAgent trims finding attributions, or " a" and "a"
+    // would be two ballots, one of them an empty approve.
+    const names = [...new Set([...voters.map((v) => v.trim()).filter(Boolean), ...byAgent.keys()])];
+    return new Map(names.map((n) => [n, decideReviewVerdict(mode, minSeverity, byAgent.get(n) ?? [])]));
 }
 const ESCALATE_TO = {
     suggestion: "medium",
@@ -47761,11 +47805,26 @@ validLines) {
             }
         }
     }
-    await octokit.rest.pulls.createReview({
-        owner, repo, pull_number: pullNumber, commit_id: commitSha, event: event,
+    const post = (ev) => octokit.rest.pulls.createReview({
+        owner, repo, pull_number: pullNumber, commit_id: commitSha, event: ev,
         body,
         comments: comments.slice(0, 20),
     });
+    try {
+        await post(event);
+    }
+    catch (e) {
+        // GitHub refuses APPROVE from the Actions token unless the repo enables
+        // "Allow GitHub Actions to create and approve pull requests" (off by
+        // default), and refuses APPROVE/REQUEST_CHANGES on the token owner's own
+        // PR. Either 422 used to lose every inline comment. The verdict still
+        // lives in the sticky and the action outputs, so post the comments as a
+        // plain COMMENT review instead.
+        const status = e.status;
+        if (event === "COMMENT" || status !== 422)
+            throw e;
+        await post("COMMENT");
+    }
     return { posted: comments.length, dropped };
 }
 
@@ -48323,6 +48382,7 @@ function buildContextBlock(input, repoIndex) {
 
 
 
+
 const CONFIG_CANDIDATES = [
     ".github/openreview.yml",
     ".github/openreview.yaml",
@@ -48489,6 +48549,27 @@ function firstLine(s) {
     const m = /"message"\s*:\s*"([^"]{1,200})"/.exec(s);
     return (m ? m[1] : s).split("\n")[0];
 }
+/** Whether the working tree holds the PR's code, so changed files can be
+ * read from disk as "full file" context. `pull_request` checks out the merge
+ * commit, which does. `issue_comment` (a `/review` comment) checks out the
+ * default branch unless the workflow asks for the PR head, and the "full
+ * file" context then showed the OLD version of every changed file beside a
+ * diff of the new one. An unknown local HEAD keeps the old behavior. */
+function checkoutHasPrCode(eventName, localHead, headSha) {
+    if (eventName !== "issue_comment")
+        return true;
+    if (!localHead)
+        return true;
+    return localHead === headSha;
+}
+function localHeadSha() {
+    try {
+        return (0,external_node_child_process_namespaceObject.execFileSync)("git", ["rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+    }
+    catch {
+        return null;
+    }
+}
 /**
  * Footer lines for the sticky (issue #52). Models line groups true spend by
  * model with wall-clock throughput; agents line shows each agent's own spend
@@ -48629,6 +48710,7 @@ async function runAskFlow(opts) {
     });
     let answer;
     let modelLine = "";
+    let failNote = `model ${provider.model} returned nothing usable`;
     try {
         const r = await runTextAgent({
             agentName: "ask",
@@ -48641,6 +48723,15 @@ async function runAskFlow(opts) {
             deadlineAt: opts.deadlineAt,
         });
         answer = r.text;
+        // A missing key or a spent budget returns no text without throwing; say
+        // which, instead of blaming the model.
+        if (r.outcome === "skipped-no-key") {
+            failNote = `no API key is set for provider \`${providerName}\``;
+            logWarning(`Ask: ${failNote}.`);
+        }
+        else if (r.outcome === "budget-exhausted") {
+            failNote = "the run budget ran out before the model was called";
+        }
         modelLine = `${provider.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
     }
     catch (e) {
@@ -48656,7 +48747,7 @@ async function runAskFlow(opts) {
     // the sticky marker, so sticky lookup (first-line match) never selects it.
     const body = answer
         ? `<!-- openreview:answer -->\n**OpenReview answer** (to \`${opts.question.slice(0, 120)}\`)\n\n${answer}\n\n<sub>Answered with \`${modelLine || provider.model}\` · react on this comment to teach future reviews · ask again with \`/ask\`</sub>`
-        : `<!-- openreview:answer -->\nOpenReview could not answer that (model ${provider.model} returned nothing usable). Try rephrasing, or run a fresh review with \`/review\`.`;
+        : `<!-- openreview:answer -->\nOpenReview could not answer that (${failNote}). Try rephrasing, or run a fresh review with \`/review\`.`;
     await octokit.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
     logInfo(`Ask: answered question (${opts.question.slice(0, 80)}).`);
     const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
@@ -48847,9 +48938,15 @@ async function run() {
         // Repo index built ONCE per run and shared by every review's context
         // builder (issue #55): the walk + candidate reads used to repeat per review.
         const repoIndex = buildRepoIndex(process.cwd(), config.defaults.ignore ?? []);
+        const prCodeOnDisk = checkoutHasPrCode(process.env.GITHUB_EVENT_NAME ?? "", localHeadSha(), headSha);
+        if (!prCodeOnDisk)
+            logWarning("Checkout is not the PR head (a /review comment checks out the default branch), so changed files " +
+                "are not sent as full-file context; they would show the old code. Callers and context_files still are.");
         const perReview = [];
         // Incremental parsed diff, shared by every incremental review in the run.
         const parsedInc = incDiff ? splitDiff(incDiff.diff) : [];
+        /** Reviews whose diff was cut at max_diff_chars, for the sticky. */
+        const diffCuts = [];
         const incIgnore = config.defaults.ignore ?? [];
         for (const review of config.reviews) {
             const prior = priorByReview.get(review.id) ?? null;
@@ -48909,6 +49006,15 @@ async function run() {
             // additive diff instead (issue #18).
             const useParsed = incActive ? parsedInc : parsedDiff;
             const scopedDiff = scopeDiff(scopedFiles, useParsed, baseFiles.length);
+            // Agents only see the first max_diff_chars of the diff (runAgent cuts
+            // it). That cut used to be silent: the sticky read like a full review
+            // of a PR whose tail no agent ever saw.
+            const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
+            if (scopedDiff.length > maxDiffChars) {
+                diffCuts.push(`\`${review.id}\` saw ${maxDiffChars.toLocaleString("en-US")} of ${scopedDiff.length.toLocaleString("en-US")} diff chars`);
+                logWarning(`Review ${review.id}: diff is ${scopedDiff.length} chars, over defaults.max_diff_chars (${maxDiffChars}); ` +
+                    `agents see only the first ${maxDiffChars}.`);
+            }
             logDebug(`Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
                 `(${scopedDiff.length} chars)`);
             // Cross-file context (issue #20): full files + call-site excerpts, budgeted.
@@ -48916,7 +49022,7 @@ async function run() {
                 repoRoot: process.cwd(),
                 scopedFiles,
                 contextFiles: review.context_files,
-                includeFullFiles: review.include_full_files ?? config.defaults.include_full_files ?? true,
+                includeFullFiles: prCodeOnDisk && (review.include_full_files ?? config.defaults.include_full_files ?? true),
                 maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
                 ignore: config.defaults.ignore ?? [],
             }, repoIndex);
@@ -49138,10 +49244,15 @@ async function run() {
                 // when every agent shares one provider (issue #12's per-provider
                 // ballots did that). A merged finding votes in each contributing
                 // agent's ballot.
+                // Every agent that reviewed votes, including the ones that found
+                // nothing: leaving them out made `all`/`majority` count only the
+                // agents with findings.
+                const voters = results.filter((r) => countsAsReview(r.outcome)).map((r) => r.agent);
                 const byAgent = groupByAgent(findings);
-                const ballots = [...byAgent.entries()].map(([name, fs]) => {
-                    const v = decideReviewVerdict(review.verdict.mode, review.verdict.min_severity, fs);
-                    logInfo(`Review ${review.id}: ballot ${name} -> ${v} (${fs.length} findings)`);
+                const ballots = [
+                    ...agentBallots(voters, findings, review.verdict.mode, review.verdict.min_severity).entries(),
+                ].map(([name, v]) => {
+                    logInfo(`Review ${review.id}: ballot ${name} -> ${v} (${byAgent.get(name)?.length ?? 0} findings)`);
                     return v;
                 });
                 const base = combineBallots(ballots, review.strategy);
@@ -49289,6 +49400,10 @@ async function run() {
         const extras = [];
         if (injectionNote) {
             extras.push(`\n\n> ⚠️ ${injectionNote}.`);
+        }
+        if (diffCuts.length > 0) {
+            extras.push(`\n\n> ⚠️ Diff cut at \`defaults.max_diff_chars\`: ${diffCuts.join("; ")}. ` +
+                `Changes past the cut were not reviewed; raise the limit or split the PR.`);
         }
         if (truncated || omitted.length > 0) {
             const bits = [];
