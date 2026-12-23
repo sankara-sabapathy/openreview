@@ -2,6 +2,7 @@ import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import * as YAML from "yaml";
 import { parseConfig, formatZodError, type OpenReviewConfig } from "./config.js";
 import { ZodError } from "zod";
@@ -21,10 +22,10 @@ import {
   type AgentOutcome,
 } from "./providers.js";
 import {
-  matchesAny, filterIgnored, dedupeFindings, applySuppression, decideReviewVerdict, combineVerdicts, combineBallots,
+  matchesAny, filterIgnored, dedupeFindings, applySuppression, combineVerdicts, combineBallots,
   applyDegradedFloor, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges, type Verdict,
   satisfiesActionVersion, runningActionVersion, builtActionVersion, renderPriorReview, matchCarriedFindings, validateFindingFiles,
-  scanPromptInjection, groupByAgent, escalateConsensus,
+  scanPromptInjection, groupByAgent, agentBallots, escalateConsensus,
 } from "./reviewer.js";
 import { parseAskComment, buildAskPrompt, collectFeedbackSignals, isAskAllowed, resolveAskProvider } from "./ask.js";
 import { renderStickyBody, upsertStickyComment, appendStickySection, renderAppendSection, createInlineReview, findStickyComment, parseStickyState, sanitizeErrorDetail, type RunStatus, type StickyFindingState } from "./github.js";
@@ -251,6 +252,26 @@ function firstLine(s: string): string {
   return (m ? m[1] : s).split("\n")[0];
 }
 
+/** Whether the working tree holds the PR's code, so changed files can be
+ * read from disk as "full file" context. `pull_request` checks out the merge
+ * commit, which does. `issue_comment` (a `/review` comment) checks out the
+ * default branch unless the workflow asks for the PR head, and the "full
+ * file" context then showed the OLD version of every changed file beside a
+ * diff of the new one. An unknown local HEAD keeps the old behavior. */
+export function checkoutHasPrCode(eventName: string, localHead: string | null, headSha: string): boolean {
+  if (eventName !== "issue_comment") return true;
+  if (!localHead) return true;
+  return localHead === headSha;
+}
+
+function localHeadSha(): string | null {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** One agent's accounted spend: totals across all its attempts (issue #52). */
 export type AgentSpend = {
   agent: string;
@@ -433,6 +454,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
   });
   let answer: string;
   let modelLine = "";
+  let failNote = `model ${provider.model} returned nothing usable`;
   try {
     const r = await runTextAgent({
       agentName: "ask",
@@ -445,6 +467,14 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
       deadlineAt: opts.deadlineAt,
     });
     answer = r.text;
+    // A missing key or a spent budget returns no text without throwing; say
+    // which, instead of blaming the model.
+    if (r.outcome === "skipped-no-key") {
+      failNote = `no API key is set for provider \`${providerName}\``;
+      logWarning(`Ask: ${failNote}.`);
+    } else if (r.outcome === "budget-exhausted") {
+      failNote = "the run budget ran out before the model was called";
+    }
     modelLine = `${provider.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
   } catch (e) {
     logWarning(`Ask: answering failed (${e instanceof Error ? e.message : String(e)}).`);
@@ -459,7 +489,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
   // the sticky marker, so sticky lookup (first-line match) never selects it.
   const body = answer
     ? `<!-- openreview:answer -->\n**OpenReview answer** (to \`${opts.question.slice(0, 120)}\`)\n\n${answer}\n\n<sub>Answered with \`${modelLine || provider.model}\` · react on this comment to teach future reviews · ask again with \`/ask\`</sub>`
-    : `<!-- openreview:answer -->\nOpenReview could not answer that (model ${provider.model} returned nothing usable). Try rephrasing, or run a fresh review with \`/review\`.`;
+    : `<!-- openreview:answer -->\nOpenReview could not answer that (${failNote}). Try rephrasing, or run a fresh review with \`/review\`.`;
   await octokit.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
   logInfo(`Ask: answered question (${opts.question.slice(0, 80)}).`);
   const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
@@ -673,6 +703,12 @@ export async function run(): Promise<void> {
     // Repo index built ONCE per run and shared by every review's context
     // builder (issue #55): the walk + candidate reads used to repeat per review.
     const repoIndex = buildRepoIndex(process.cwd(), config.defaults.ignore ?? []);
+    const prCodeOnDisk = checkoutHasPrCode(process.env.GITHUB_EVENT_NAME ?? "", localHeadSha(), headSha);
+    if (!prCodeOnDisk)
+      logWarning(
+        "Checkout is not the PR head (a /review comment checks out the default branch), so changed files " +
+          "are not sent as full-file context; they would show the old code. Callers and context_files still are."
+      );
 
     type AgentRun = {
       agent: string;
@@ -705,6 +741,8 @@ export async function run(): Promise<void> {
     }[] = [];
     // Incremental parsed diff, shared by every incremental review in the run.
     const parsedInc = incDiff ? splitDiff(incDiff.diff) : [];
+    /** Reviews whose diff was cut at max_diff_chars, for the sticky. */
+    const diffCuts: string[] = [];
     const incIgnore = config.defaults.ignore ?? [];
     for (const review of config.reviews) {
       const prior = priorByReview.get(review.id) ?? null;
@@ -765,6 +803,19 @@ export async function run(): Promise<void> {
       // additive diff instead (issue #18).
       const useParsed = incActive ? parsedInc : parsedDiff;
       const scopedDiff = scopeDiff(scopedFiles, useParsed, baseFiles.length);
+      // Agents only see the first max_diff_chars of the diff (runAgent cuts
+      // it). That cut used to be silent: the sticky read like a full review
+      // of a PR whose tail no agent ever saw.
+      const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
+      if (scopedDiff.length > maxDiffChars) {
+        diffCuts.push(
+          `\`${review.id}\` saw ${maxDiffChars.toLocaleString("en-US")} of ${scopedDiff.length.toLocaleString("en-US")} diff chars`
+        );
+        logWarning(
+          `Review ${review.id}: diff is ${scopedDiff.length} chars, over defaults.max_diff_chars (${maxDiffChars}); ` +
+            `agents see only the first ${maxDiffChars}.`
+        );
+      }
       logDebug(
         `Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
           `(${scopedDiff.length} chars)`
@@ -775,7 +826,7 @@ export async function run(): Promise<void> {
         scopedFiles,
         contextFiles: review.context_files,
         includeFullFiles:
-          review.include_full_files ?? config.defaults.include_full_files ?? true,
+          prCodeOnDisk && (review.include_full_files ?? config.defaults.include_full_files ?? true),
         maxContextChars:
           review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
         ignore: config.defaults.ignore ?? [],
@@ -1033,10 +1084,15 @@ export async function run(): Promise<void> {
         // when every agent shares one provider (issue #12's per-provider
         // ballots did that). A merged finding votes in each contributing
         // agent's ballot.
+        // Every agent that reviewed votes, including the ones that found
+        // nothing: leaving them out made `all`/`majority` count only the
+        // agents with findings.
+        const voters = results.filter((r) => countsAsReview(r.outcome)).map((r) => r.agent);
         const byAgent = groupByAgent(findings);
-        const ballots = [...byAgent.entries()].map(([name, fs]) => {
-          const v = decideReviewVerdict(review.verdict.mode, review.verdict.min_severity, fs);
-          logInfo(`Review ${review.id}: ballot ${name} -> ${v} (${fs.length} findings)`);
+        const ballots = [
+          ...agentBallots(voters, findings, review.verdict.mode, review.verdict.min_severity).entries(),
+        ].map(([name, v]) => {
+          logInfo(`Review ${review.id}: ballot ${name} -> ${v} (${byAgent.get(name)?.length ?? 0} findings)`);
           return v;
         });
         const base = combineBallots(ballots, review.strategy);
@@ -1202,6 +1258,12 @@ export async function run(): Promise<void> {
     const extras: string[] = [];
     if (injectionNote) {
       extras.push(`\n\n> ⚠️ ${injectionNote}.`);
+    }
+    if (diffCuts.length > 0) {
+      extras.push(
+        `\n\n> ⚠️ Diff cut at \`defaults.max_diff_chars\`: ${diffCuts.join("; ")}. ` +
+          `Changes past the cut were not reviewed; raise the limit or split the PR.`
+      );
     }
     if (truncated || omitted.length > 0) {
       const bits: string[] = [];

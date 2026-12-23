@@ -88,6 +88,8 @@ describe("error classification (issue #101)", () => {
       "llm x 429: insufficient_quota",
       "llm x 403: monthly usage limit reached for this subscription",
       "anthropic 404: model: claude-x does not exist",
+      // OpenCode Go's wording for a model outside the plan (seen on PR 104).
+      'llm https://opencode.ai/zen/go/v1 400: {"error":{"message":"Model cat-jam-free isn\'t included in OpenCode Go"}}',
     ])
       assert.ok(isModelLevelError(m), m);
     for (const m of ["llm x 500: boom", "llm x 401: unauthorized", "timeout after 420s", "llm x 400: bad request"])

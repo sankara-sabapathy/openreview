@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  agentBallots,
   combineVerdicts,
   combineBallots,
   decideReviewVerdict,
@@ -133,6 +134,14 @@ describe("matchGlob (issue #48)", () => {
   const cases: [path: string, pattern: string, expected: boolean][] = [
     // **/*.ext must match root-level AND nested (the bug).
     ["main.ts", "**/*.ts", true],
+    // `?` is one non-slash char; it used to reach the RegExp as a quantifier
+    // and throw "Nothing to repeat", failing the whole run.
+    ["src/a.ts", "src/?.ts", true],
+    ["src/ab.ts", "src/?.ts", false],
+    ["src/.ts", "src/?.ts", false],
+    ["a/b", "a?b", false],
+    ["b", "a?b", false],
+    ["axb", "a?b", true],
     ["src/a.ts", "**/*.ts", true],
     ["src/deep/nested/a.ts", "**/*.ts", true],
     ["a.js", "**/*.js", true],
@@ -619,6 +628,25 @@ describe("groupByAgent (issue #56a)", () => {
   it("keeps degenerate agent names on their own ballot", () => {
     const by = groupByAgent([F(""), F("+")]);
     assert.equal(by.size, 2);
+  });
+});
+
+describe("agentBallots", () => {
+  const F = (agent: string, severity: "high" | "medium" | "suggestion" = "high") => ({ agent, severity });
+  it("gives agents that found nothing an approving ballot", () => {
+    const b = agentBallots(["a", "b", "c"], [F("a")], "request_changes", "high");
+    assert.deepEqual([...b.entries()].sort(), [["a", "request_changes"], ["b", "approve"], ["c", "approve"]]);
+  });
+  it("lets `all` and `majority` outvote a lone finding", () => {
+    const ballots = [...agentBallots(["a", "b", "c"], [F("a")], "request_changes", "high").values()];
+    assert.equal(combineBallots(ballots, "all"), "approve");
+    assert.equal(combineBallots(ballots, "majority"), "approve");
+    assert.equal(combineBallots(ballots, "any"), "request_changes");
+  });
+  it("counts a merged finding for each source agent and keeps unlisted finders", () => {
+    const b = agentBallots(["a"], [F("a+b")], "request_changes", "high");
+    assert.equal(b.get("a"), "request_changes");
+    assert.equal(b.get("b"), "request_changes");
   });
 });
 

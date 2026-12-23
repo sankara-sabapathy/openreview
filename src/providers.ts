@@ -484,7 +484,7 @@ async function callOpenAICompatible(opts: {
   }
 }
 
-function kindDefaults(kind: string | undefined): {
+function kindDefaults(kind: string | undefined, opencodeBaseUrl = ""): {
   protocol: ProviderProtocol;
   baseUrl: string;
 } {
@@ -495,7 +495,10 @@ function kindDefaults(kind: string | undefined): {
       return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
     case "opencode":
     case "openai-compatible":
-      return { protocol: "openai-chat", baseUrl: "https://opencode.ai/zen/go/v1" };
+      // The `opencode-base-url` action input (e.g. Zen pay-as-you-go) used to
+      // be read and then ignored: every opencode provider without its own
+      // base_url went to the Go endpoint.
+      return { protocol: "openai-chat", baseUrl: opencodeBaseUrl || "https://opencode.ai/zen/go/v1" };
     default:
       return { protocol: "openai-chat", baseUrl: "https://api.openai.com/v1" };
   }
@@ -570,7 +573,7 @@ export function resolveProvider(
   env: NodeJS.ProcessEnv,
   sessionId: string
 ): ResolvedProvider {
-  const def = kindDefaults(provider.kind);
+  const def = kindDefaults(provider.kind, keys.opencodeBaseUrl);
   const protocol = provider.protocol ?? def.protocol;
   const baseUrl = provider.base_url ?? def.baseUrl;
   const endpointPath =
@@ -670,7 +673,7 @@ export function retryBackoffMs(lastError: string, attempt: number): number {
  * same model will not recover within a run, so retries are skipped and a
  * fallback model (when configured) is tried instead. */
 export function isModelLevelError(message: string): boolean {
-  return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported)|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(
+  return /\bmodel\b[^.\n]{0,40}?\b(is )?(unavailable|not (found|available|supported|included)|isn't included|is not included|does not exist|deprecated|retired|disabled)|\b(unknown|invalid|unsupported|no such) model\b|model_not_found| 402[:\s]|payment required|insufficient[_ ]quota|quota (exceeded|exhausted)|usage limit|out of credits|insufficient (credits|balance)/i.test(
     message
   );
 }
@@ -1179,10 +1182,20 @@ export function extractReviewJson(raw: string): { findings?: any[]; [k: string]:
   //    carries a findings array. Lazy on purpose: a 130k-token reasoning trace
   //    holds thousands of `{...}` fragments from quoted code, and materializing
   //    them all (let alone parsing each) is what made this fail on a live run.
-  for (const cand of balancedObjects(cleaned)) {
-    if (!cand.includes("findings")) continue; // cheap pre-filter
-    const found = pickFindings(tryParse(cand));
+  const scan = balancedObjects(cleaned);
+  let step = scan.next();
+  while (!step.done) {
+    const cand = step.value;
+    // Cheap pre-filter: only a region mentioning findings is parsed, and only
+    // an unparseable one of those is searched inside (bounded re-scan).
+    if (!cand.includes("findings")) {
+      step = scan.next(false);
+      continue;
+    }
+    const parsed = tryParse(cand);
+    const found = pickFindings(parsed);
     if (found) return found;
+    step = scan.next(parsed === null);
   }
   // 3. Tolerate a differently-shaped object rather than losing the response.
   return direct;
@@ -1220,7 +1233,7 @@ function tryParse(s: string): { findings?: any[] } | null {
  * below that reintroduces the exact failure this replaces. The scan is lazy and
  * exits on the first `findings` object, so a large bound costs nothing in the
  * common case. */
-function* balancedObjects(s: string, maxScan = 4_000_000): Generator<string> {
+function* balancedObjects(s: string, maxScan = 4_000_000): Generator<string, void, boolean | undefined> {
   const limit = Math.min(s.length, maxScan);
   let i = 0;
   while (i < limit) {
@@ -1265,7 +1278,12 @@ function* balancedObjects(s: string, maxScan = 4_000_000): Generator<string> {
       i++;
       continue;
     }
-    yield s.slice(i, end + 1);
-    i = end + 1; // nested objects are inside the candidate we just yielded
+    const cand = s.slice(i, end + 1);
+    const resumeInside = yield cand;
+    // Nested objects sit inside the candidate just yielded. When the caller
+    // could not use it (prose like `{plan: {"findings":[...]}}` is balanced
+    // but not JSON), step inside it instead of skipping the whole region,
+    // or the real findings object nested in it is never reached.
+    i = resumeInside === true ? i + 1 : end + 1;
   }
 }
