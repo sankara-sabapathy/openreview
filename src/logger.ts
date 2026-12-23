@@ -28,12 +28,6 @@ export function initLogger(): LogLevel {
   return level;
 }
 
-/** Test hook: pin the level without reading action inputs. */
-export function setLogLevelForTests(next: LogLevel): void {
-  level = next;
-  initialized = true;
-}
-
 function enabled(at: LogLevel): boolean {
   return ORDER[at] >= ORDER[level];
 }

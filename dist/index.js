@@ -45169,11 +45169,6 @@ function initLogger() {
     }
     return level;
 }
-/** Test hook: pin the level without reading action inputs. */
-function setLogLevelForTests(next) {
-    level = next;
-    initialized = true;
-}
 function enabled(at) {
     return ORDER[at] >= ORDER[level];
 }
