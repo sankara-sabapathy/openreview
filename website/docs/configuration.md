@@ -110,12 +110,12 @@ to 5 models to try, in order, on the same `base_url` and key:
 providers:
   go:
     protocol: openai-chat
-    model: cat-jam-free
+    model: glm-5.3-flash
     base_url: https://opencode.ai/zen/go/v1
     key_from: secrets.OPENCODE_API_KEY
     extra_body: { reasoning_effort: "low" }
     fallback_models:
-      - glm-5.3-flash                                  # bare id: inherits everything else
+      - kimi-k3                                        # bare id: inherits everything else
       - { model: deepseek-v4.1-flash, json_mode: true, extra_body: { max_tokens: 8000 } }
 ```
 

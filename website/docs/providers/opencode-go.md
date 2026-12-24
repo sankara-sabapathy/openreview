@@ -55,17 +55,20 @@ Free models disappear without notice, so pair one with a
 answers "Model is unavailable", the review moves to the next model in the same
 run instead of failing.
 
-Go's free models change without notice: the table above was checked on
-2026-10-02, and `cat-jam-free` (used by this repo from 2026-10-15 until Go
-dropped it in December 2026) appeared after it. For a PR on every push, free models are the sensible default
-— usage is only a few thousand tokens per review, and subscription minutes add up
-fast over a busy repo:
+Go's free models come and go: the table above was checked on 2026-10-02, and
+`cat-jam-free` (used by this repo from 2026-10-15 until Go dropped it in
+December 2026) appeared after it. The recommended config is `glm-5.3-flash`,
+which counts against the Go plan's allowance, with `kimi-k3` as fallback; any
+free model must always be paired with
+[`fallback_models`](../configuration.md#model-fallback):
 
 ```yaml
 providers:
   go:
     protocol: openai-chat
-    model: cat-jam-free
+    model: glm-5.3-flash
+    fallback_models:
+      - kimi-k3
     base_url: https://opencode.ai/zen/go/v1
     key_from: secrets.OPENCODE_API_KEY
 ```
