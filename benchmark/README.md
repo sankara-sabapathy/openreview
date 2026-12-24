@@ -25,6 +25,16 @@ severity floor or line tolerance:
 npm run bench -- --replay run.json --min-severity medium --tolerance 1
 ```
 
+Compare a saved baseline against another saved run (also no API calls):
+
+```sh
+npm run bench -- --replay run-v0.20.json --compare run-v0.19.json
+```
+
+The comparison report shows TP/FP/FN, precision/recall/F1, total tokens,
+tokens per matched bug, calls, cache reads/writes, wall time, p95 wall time, and
+per-case deltas.
+
 Other flags: `--only id1,id2` runs a subset, `--cases <dir>` points at another
 case set.
 
@@ -36,10 +46,11 @@ the case's `after/` tree), subagent fan-out followed by `main` synthesis when
 `main_mode: synthesize`, dedupe and noise controls. Nothing is posted to GitHub.
 
 The run JSON records each agent call's normalized usage (total input, cache
-read/write, output, reasoning) and the Markdown report adds a **Usage (tokens)**
-section with calls, uncached input, cache breakdown, output, reasoning, and
-tokens per matched bug. Unknown usage stays unknown; it is never counted as
-zero.
+read/write, output, reasoning) and the case's wall-clock seconds. The Markdown
+report adds a **Usage (tokens)** section with calls, uncached input, cache
+breakdown, output, reasoning, tokens per matched bug, and a **Latency** section
+with per-case wall time, calls, slowest call, and total/p50/p95 wall time.
+Unknown usage stays unknown; it is never counted as zero.
 
 A finding **matches** a seeded bug when it names the same file and either
 

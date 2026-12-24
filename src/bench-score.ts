@@ -90,6 +90,13 @@ function samePath(found: string, expected: string): boolean {
   return f === e || f.replace(/^[ab]\//, "") === e;
 }
 
+export type CaseLatency = {
+  /** Wall-clock seconds for reviewing the case; null when old replay data. */
+  wallSeconds: number | null;
+  calls: number;
+  slowestCallSeconds: number | null;
+};
+
 export type CaseScore = {
   id: string;
   bugs: number;
@@ -107,6 +114,8 @@ export type CaseScore = {
   falsePositives: ScoredFinding[];
   /** Attached by the runner from provider usage; absent on old replay files. */
   usage?: CaseUsage;
+  /** Attached by the runner from measured case/agent timings. */
+  latency?: CaseLatency;
 };
 
 /**
@@ -172,7 +181,47 @@ export type Totals = {
   cleanCaseFalsePositives: number;
   /** Token/call accounting across all cases; calls is 0 for old score-only callers. */
   usage: CaseUsage;
+  /** Wall-clock latency across cases with recorded timing. */
+  latency: LatencyTotals;
 };
+
+export type LatencyTotals = {
+  calls: number;
+  /** Cases that have a recorded wall time. */
+  timedCases: number;
+  totalWallSeconds: number | null;
+  p50WallSeconds: number | null;
+  p95WallSeconds: number | null;
+  slowestCase: string | null;
+  slowestCaseSeconds: number | null;
+};
+
+function percentile(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil(p * sorted.length) - 1));
+  return sorted[idx];
+}
+
+export function summarizeLatency(scores: CaseScore[]): LatencyTotals {
+  const timed = scores.filter(
+    (s): s is CaseScore & { latency: CaseLatency & { wallSeconds: number } } =>
+      typeof s.latency?.wallSeconds === "number" && Number.isFinite(s.latency.wallSeconds)
+  );
+  const walls = timed.map((s) => s.latency.wallSeconds).sort((a, b) => a - b);
+  const slowest = timed.reduce<CaseScore | null>(
+    (max, s) => (max === null || s.latency!.wallSeconds! > max.latency!.wallSeconds! ? s : max),
+    null
+  );
+  return {
+    calls: scores.reduce((n, s) => n + (s.latency?.calls ?? 0), 0),
+    timedCases: timed.length,
+    totalWallSeconds: timed.length > 0 ? walls.reduce((a, b) => a + b, 0) : null,
+    p50WallSeconds: percentile(walls, 0.5),
+    p95WallSeconds: percentile(walls, 0.95),
+    slowestCase: slowest?.id ?? null,
+    slowestCaseSeconds: slowest ? slowest.latency!.wallSeconds! : null,
+  };
+}
 
 export function totals(scores: CaseScore[]): Totals {
   const sum = (k: "bugs" | "findings" | "tp" | "fp" | "fn" | "duplicates") => scores.reduce((n, s) => n + s[k], 0);
@@ -196,6 +245,7 @@ export function totals(scores: CaseScore[]): Totals {
     f1,
     cleanCaseFalsePositives: scores.filter((s) => s.bugs === 0).reduce((n, s) => n + s.fp, 0),
     usage: mergeCaseUsage(scores.map((s) => s.usage ?? { calls: 0, known: 0, tokens: null })),
+    latency: summarizeLatency(scores),
   };
 }
 
@@ -244,7 +294,101 @@ export function renderReport(scores: CaseScore[], t: Totals, notes: string[] = [
         (t.usage.known < t.usage.calls ? "; calls that omitted usage are unknown, not zero." : ".")
     );
   }
+  const sec = (x: number | null | undefined) => (typeof x === "number" ? `${x.toFixed(1)}s` : "—");
+  const latScores = scores.filter((s) => s.latency && s.latency.wallSeconds !== null);
+  if (latScores.length > 0) {
+    lines.push(
+      "",
+      "## Latency",
+      "",
+      "| case | wall | calls | slowest call |",
+      "|---|---:|---:|---:|"
+    );
+    for (const s of latScores) {
+      lines.push(
+        `| ${s.id} | ${sec(s.latency!.wallSeconds)} | ${s.latency!.calls} | ${sec(s.latency!.slowestCallSeconds)} |`
+      );
+    }
+    const l = t.latency;
+    lines.push(
+      `| **Total** | ${sec(l.totalWallSeconds)} | ${l.calls} | — |`,
+      "",
+      `**Latency:** total wall ${sec(l.totalWallSeconds)} · p50 ${sec(l.p50WallSeconds)} · p95 ${sec(l.p95WallSeconds)}` +
+        (l.slowestCase ? ` · slowest ${l.slowestCase} (${sec(l.slowestCaseSeconds)})` : "") +
+        ` · ${l.timedCases}/${scores.length} case(s) with timing.`
+    );
+  }
   lines.push(...notes.map((n) => `> ${n}`));
+  return lines.join("\n");
+}
+
+export type BenchRunSummary = {
+  label?: string;
+  scores: CaseScore[];
+  totals: Totals;
+};
+
+const tokensOf = (s: CaseScore): number | null =>
+  s.usage?.tokens ? s.usage.tokens.in + s.usage.tokens.out : null;
+const tokensPerTp = (t: Totals): number | null =>
+  t.usage.tokens && t.tp > 0 ? (t.usage.tokens.in + t.usage.tokens.out) / t.tp : null;
+
+/** Compare two scored runs (baseline vs current) without API calls. */
+export function compareReport(base: BenchRunSummary, curr: BenchRunSummary): string {
+  const b = base.totals;
+  const c = curr.totals;
+  const pctVal = (x: number | null) => (x === null ? "—" : `${(x * 100).toFixed(1)}%`);
+  const ppDelta = (x: number | null, y: number | null) =>
+    x === null || y === null ? "—" : `${y - x >= 0 ? "+" : ""}${((y - x) * 100).toFixed(1)}pp`;
+  const intDelta = (x: number, y: number) => `${y - x >= 0 ? "+" : ""}${y - x}`;
+  const tok = (x: number | null) => (x === null ? "—" : formatTokens(Math.round(x)));
+  const tokDelta = (x: number | null, y: number | null) =>
+    x === null || y === null ? "—" : `${y - x >= 0 ? "+" : "-"}${formatTokens(Math.round(Math.abs(y - x)))}`;
+  const sec = (x: number | null) => (x === null ? "—" : `${x.toFixed(1)}s`);
+  const secDelta = (x: number | null, y: number | null) =>
+    x === null || y === null ? "—" : `${y - x >= 0 ? "+" : ""}${(y - x).toFixed(1)}s`;
+  const bt = b.usage.tokens;
+  const ct = c.usage.tokens;
+  const rows: [string, string, string, string][] = [
+    ["TP", String(b.tp), String(c.tp), intDelta(b.tp, c.tp)],
+    ["FP", String(b.fp), String(c.fp), intDelta(b.fp, c.fp)],
+    ["FN", String(b.fn), String(c.fn), intDelta(b.fn, c.fn)],
+    ["Precision", pctVal(b.precision), pctVal(c.precision), ppDelta(b.precision, c.precision)],
+    ["Recall", pctVal(b.recall), pctVal(c.recall), ppDelta(b.recall, c.recall)],
+    ["F1", pctVal(b.f1), pctVal(c.f1), ppDelta(b.f1, c.f1)],
+    ["Tokens", tok(bt ? bt.in + bt.out : null), tok(ct ? ct.in + ct.out : null), tokDelta(bt ? bt.in + bt.out : null, ct ? ct.in + ct.out : null)],
+    ["Tokens / TP", tok(tokensPerTp(b)), tok(tokensPerTp(c)), tokDelta(tokensPerTp(b), tokensPerTp(c))],
+    ["Calls", String(b.usage.calls), String(c.usage.calls), intDelta(b.usage.calls, c.usage.calls)],
+    ["Cache read", tok(bt?.cacheRead ?? 0), tok(ct?.cacheRead ?? 0), tokDelta(bt?.cacheRead ?? 0, ct?.cacheRead ?? 0)],
+    ["Cache write", tok(bt?.cacheWrite ?? 0), tok(ct?.cacheWrite ?? 0), tokDelta(bt?.cacheWrite ?? 0, ct?.cacheWrite ?? 0)],
+    ["Total wall", sec(b.latency.totalWallSeconds), sec(c.latency.totalWallSeconds), secDelta(b.latency.totalWallSeconds, c.latency.totalWallSeconds)],
+    ["p95 wall", sec(b.latency.p95WallSeconds), sec(c.latency.p95WallSeconds), secDelta(b.latency.p95WallSeconds, c.latency.p95WallSeconds)],
+  ];
+  const lines = [
+    "## Comparison",
+    "",
+    `Baseline: **${base.label ?? "baseline"}** · Current: **${curr.label ?? "current"}**`,
+    "",
+    "| metric | baseline | current | delta |",
+    "|---|---:|---:|---:|",
+    ...rows.map((r) => `| ${r[0]} | ${r[1]} | ${r[2]} | ${r[3]} |`),
+  ];
+  const baseById = new Map(base.scores.map((s) => [s.id, s]));
+  const common = curr.scores.filter((s) => baseById.has(s.id));
+  if (common.length > 0) {
+    lines.push(
+      "",
+      "| case | TP (base → cur) | FP (base → cur) | tokens (base → cur) | wall (base → cur) |",
+      "|---|---:|---:|---:|---:|"
+    );
+    for (const cs of common) {
+      const bs = baseById.get(cs.id)!;
+      lines.push(
+        `| ${cs.id} | ${bs.tp} → ${cs.tp} | ${bs.fp} → ${cs.fp} | ${tok(tokensOf(bs))} → ${tok(tokensOf(cs))} | ` +
+          `${sec(bs.latency?.wallSeconds ?? null)} → ${sec(cs.latency?.wallSeconds ?? null)} |`
+      );
+    }
+  }
   return lines.join("\n");
 }
 
