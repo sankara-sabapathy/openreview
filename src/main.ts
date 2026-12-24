@@ -23,6 +23,7 @@ import {
   type Usage,
   addUsage,
   cacheGroupKey,
+  createTokenBudget,
 } from "./providers.js";
 import {
   matchesAny, filterIgnored, dedupeFindings, applySuppression, combineVerdicts, combineBallots,
@@ -598,6 +599,9 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
       keys,
       sessionId: opts.sessionId,
       deadlineAt: opts.deadlineAt,
+      runBudget: createTokenBudget(config.defaults.max_tokens_per_run),
+      agentBudget: createTokenBudget(config.defaults.max_tokens_per_agent),
+      maxOutputTokens: config.defaults.max_output_tokens,
     });
     answer = r.text;
     // A missing key or a spent budget returns no text without throwing; say
@@ -727,9 +731,16 @@ export async function run(): Promise<void> {
     // timeout to what is left, and `runAgent` refuses to start once it is gone.
     const maxRuntimeS = config.defaults.max_runtime_s ?? 1200;
     const maxConcurrency = config.defaults.max_concurrency ?? 4;
+    const maxTokensPerRun = config.defaults.max_tokens_per_run ?? 1_000_000;
+    const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
+    const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
+    const runBudget = createTokenBudget(maxTokensPerRun);
     const deadlineAt = Date.now() + maxRuntimeS * 1000;
     logInfo(
-      `Run budget: ${maxRuntimeS}s total, ${maxConcurrency} agent(s) in flight per review` +
+      `Run budget: ${maxRuntimeS}s total, ${maxConcurrency} agent(s) in flight per review; ` +
+        `tokens ${maxTokensPerRun > 0 ? formatTokens(maxTokensPerRun) + " run" : "unlimited run"} / ` +
+        `${maxTokensPerAgent > 0 ? formatTokens(maxTokensPerAgent) + " per agent" : "unlimited per agent"}, ` +
+        `max output ${formatTokens(maxOutputTokens)}/call` +
         (config.reviews.length > 1
           ? `; projected worst case ~${Math.ceil(
               (config.reviews.length *
@@ -1070,6 +1081,8 @@ export async function run(): Promise<void> {
           }
         }
         const p = provider;
+        // Per-agent ledger survives batches, retries, and fallback legs.
+        const agentBudget = createTokenBudget(maxTokensPerAgent);
         const failedTask = (e: unknown): TaskResult => {
           const msg = (e as Error).message;
           logWarning(`Agent ${a.name} failed: ${msg}`);
@@ -1168,6 +1181,9 @@ export async function run(): Promise<void> {
               suggestFixes: review.suggest_fixes ?? true,
               cacheDiff: flags.diff,
               cacheContext: flags.context,
+              runBudget,
+              agentBudget,
+              maxOutputTokens,
             });
           const toTask = (result: Awaited<ReturnType<typeof callBatch>>): TaskResult => ({
             findings: result.findings,
@@ -1559,6 +1575,22 @@ export async function run(): Promise<void> {
     if (agentsLine) {
       extras.push(`\n<sub>Agents: ${agentsLine}</sub>`);
       logInfo(`Per-agent usage: ${agentsLine}`);
+    }
+    if (runBudget) {
+      extras.push(
+        `\n<sub>Token budget: ${formatTokens(runBudget.spent)}/${formatTokens(runBudget.limit)} run` +
+          (maxTokensPerAgent > 0 ? ` · ${formatTokens(maxTokensPerAgent)}/agent max` : "") +
+          ` · ${formatTokens(maxOutputTokens)}/call output max</sub>`
+      );
+    }
+    const budgetExhausted = perReview.flatMap((r) => r.agents).filter((a) => a.outcome === "budget-exhausted");
+    if (budgetExhausted.length > 0) {
+      const names = [...new Set(budgetExhausted.map((a) => a.agent))].map((a) => `\`${a}\``).join(", ");
+      extras.push(
+        `\n\n> ⚠️ ${budgetExhausted.length} agent(s) stopped by the token budget: ${names}. ` +
+          `Raise \`defaults.max_tokens_per_run\` / \`defaults.max_tokens_per_agent\`, or narrow \`if_paths\`.`
+      );
+      logWarning(`${budgetExhausted.length} agent(s) stopped by the token budget: ${names}`);
     }
     // Incremental ledgers ride the same footer path in both sticky modes
     // (issue #18): fixed/still-open/new counts plus the fixed list.

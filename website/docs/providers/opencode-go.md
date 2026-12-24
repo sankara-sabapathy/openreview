@@ -177,7 +177,9 @@ every agent. OpenReview's parser tolerates prose *around* JSON, not prose
 > `max_tokens`.)
 > The output cap is 2000 tokens per agent, or 4000 for a synthesizing `main`
 > (it also writes the summary and walkthrough); `extra_body: { max_tokens: N }`
-> overrides both. `deepseek-v4-flash` with `reasoning_effort: "low"` writes its
+> can request a different cap, clamped by `defaults.max_output_tokens` (default
+> 16000; the self-review config raises it to 64000 for its reasoning fallback).
+> `deepseek-v4-flash` with `reasoning_effort: "low"` writes its
 > thinking as prose *before* the JSON and keeps going until the cap: on #82 it
 > was cut off at both 2000 and 8000 tokens, so this repo switched its own
 > reviews to `cat-jam-free`.

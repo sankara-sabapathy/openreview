@@ -412,6 +412,7 @@ export class AgentFailedError extends Error {
 
 /** Compact token counts: 12345 -> "12.3k". */
 export function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return `${n}`;
 }
@@ -428,6 +429,9 @@ async function callAnthropic(opts: {
   maxTokens: number;
 }): Promise<{ text: string; usage: Usage; shape: string }> {
   const base = opts.baseUrl.replace(/\/$/, "");
+  // max_tokens is owned by runAgent (role default -> maxOutputTokens -> budget
+  // clamp), so extra_body cannot silently bypass the output ceiling.
+  const { max_tokens: _extraMax, ...extra } = opts.extraBody ?? {};
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs);
   const bodyFor = (useCache: boolean) => ({
@@ -444,7 +448,7 @@ async function callAnthropic(opts: {
         })),
       },
     ],
-    ...opts.extraBody,
+    ...extra,
   });
   const post = (body: unknown) =>
     fetch(`${base}${opts.endpointPath}`, {
@@ -567,6 +571,7 @@ async function callOpenAICompatible(opts: {
   maxTokens: number;
 }): Promise<{ text: string; usage: Usage; shape: string }> {
   const base = opts.baseUrl.replace(/\/$/, "");
+  const { max_tokens: _extraMax, ...extra } = opts.extraBody ?? {};
   const body: Record<string, unknown> = {
     model: opts.model,
     // Consecutive user messages are intentional: each shared evidence block
@@ -578,7 +583,7 @@ async function callOpenAICompatible(opts: {
     ],
     temperature: 0.2,
     max_tokens: opts.maxTokens,
-    ...opts.extraBody,
+    ...extra,
   };
   if (opts.jsonMode) body.response_format = { type: "json_object" };
   const ctrl = new AbortController();
@@ -805,6 +810,45 @@ export function isAuthError(message: string): boolean {
   return / 40[13][:\s]|unauthori[sz]ed|invalid (api )?key|forbidden/i.test(message);
 }
 
+/** Mutable token ledger shared by every call/attempt/fallback leg in a scope.
+ * `reserved` holds pre-call input estimates so concurrent calls cannot all
+ * start against the same remaining budget. */
+export type TokenBudget = { limit: number; spent: number; reserved: number };
+
+/** limit <= 0 / undefined means unlimited (returns undefined). */
+export function createTokenBudget(limit?: number): TokenBudget | undefined {
+  return typeof limit === "number" && Number.isFinite(limit) && limit > 0
+    ? { limit: Math.floor(limit), spent: 0, reserved: 0 }
+    : undefined;
+}
+
+/** Conservative local token estimate (no tokenizer dependency): ~3 chars/token
+ * for code-heavy prompts. Used for pre-call budget checks, never for billing. */
+export function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 3));
+}
+
+function remainingBudget(b?: TokenBudget): number {
+  return b ? Math.max(0, b.limit - b.spent - b.reserved) : Infinity;
+}
+
+function reserveBudgets(budgets: (TokenBudget | undefined)[], amount: number): boolean {
+  const need = Math.max(0, Math.ceil(amount));
+  for (const b of budgets) if (b && b.limit - b.spent - b.reserved < need) return false;
+  for (const b of budgets) if (b) b.reserved += need;
+  return true;
+}
+
+function releaseBudgets(budgets: (TokenBudget | undefined)[], amount: number): void {
+  const n = Math.max(0, Math.ceil(amount));
+  for (const b of budgets) if (b) b.reserved = Math.max(0, b.reserved - n);
+}
+
+function chargeBudgets(budgets: (TokenBudget | undefined)[], amount: number): void {
+  const n = Math.max(0, Math.ceil(amount));
+  for (const b of budgets) if (b) b.spent += n;
+}
+
 export async function runAgent(opts: {
   agentName: string;
   providerName: string;
@@ -837,14 +881,28 @@ export async function runAgent(opts: {
    * lone call never pays an explicit cache-write premium. */
   cacheDiff?: boolean;
   cacheContext?: boolean;
+  /** Token/spend discipline (M4): run and per-agent ledgers shared across
+   * calls/retries/fallback legs, plus a per-call output ceiling. */
+  runBudget?: TokenBudget;
+  agentBudget?: TokenBudget;
+  maxOutputTokens?: number;
 }): Promise<AgentResult> {
   const synth = opts.priorFindings !== undefined;
   const incremental = opts.priorReview !== undefined;
   const suggest = opts.suggestFixes === true;
   // The synthesizer also writes a summary and a per-file walkthrough, so it
-  // gets twice the plain reviewer's output budget. extra_body.max_tokens
-  // still overrides either (it is spread after this default).
-  const maxTokens = synth ? 4000 : 2000;
+  // gets twice the plain reviewer's output budget. extra_body.max_tokens can
+  // still request a different ceiling, but maxOutputTokens and the remaining
+  // token budget clamp it; extra_body is stripped of max_tokens before the
+  // request so it can no longer bypass those caps.
+  const extraMaxRaw = (opts.provider.extra_body as Record<string, unknown> | undefined)?.max_tokens;
+  const requestedMax = Math.max(
+    1,
+    typeof extraMaxRaw === "number" && Number.isFinite(extraMaxRaw) ? Math.floor(extraMaxRaw) : synth ? 4000 : 2000
+  );
+  const maxOutputCap =
+    typeof opts.maxOutputTokens === "number" && opts.maxOutputTokens > 0 ? Math.floor(opts.maxOutputTokens) : undefined;
+  const configuredMaxTokens = maxOutputCap ? Math.min(requestedMax, maxOutputCap) : requestedMax;
   const schema = synth ? FINDINGS_SCHEMA : findingSchema({ status: incremental, suggestion: suggest });
   // Shared prefix: diff, then optional context. Both are byte-identical across
   // same-model sibling calls on the same batch; role/schema/findings follow in
@@ -914,19 +972,44 @@ export async function runAgent(opts: {
   let emptyRetries = 0;
   let attemptsMade = 0;
   let lastShape = "";
+  const promptText = prompt.system + "\n\n" + prompt.blocks.map((b) => b.text).join("\n\n");
+  const estimatedInput = estimateTokens(promptText);
+  const budgets = [opts.runBudget, opts.agentBudget];
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    // Re-check the budget before EVERY attempt. A retry is a new HTTP call: it
-    // must not start once the run budget is gone, or the run overruns
+    // Re-check the deadline before EVERY attempt. A retry is a new HTTP call:
+    // it must not start once the run budget is gone, or the run overruns
     // max_runtime_s by up to maxAttempts x timeout_s.
     if (opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) {
       logWarning(`Agent ${opts.agentName}: run budget exhausted before attempt ${attempt}.`);
       break;
     }
+    // Token budget pre-check: reserve the estimated input before sending;
+    // concurrent calls cannot all spend the same remaining budget.
+    const available = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
+    if (available < estimatedInput + 1) {
+      const left = Number.isFinite(available) ? Math.max(0, Math.floor(available)) : "∞";
+      logWarning(
+        `Agent ${opts.agentName}: token budget exhausted before attempt ${attempt} ` +
+          `(need ~${estimatedInput} input + 1 output token(s), ${left} left).`
+      );
+      if (attempt === 1) {
+        const now = Date.now();
+        return { findings: [], usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+      }
+      lastError = "token budget exhausted";
+      break;
+    }
+    reserveBudgets(budgets, estimatedInput);
+    const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
+    const effectiveMaxTokens = Number.isFinite(afterReserve)
+      ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
+      : configuredMaxTokens;
     attemptsMade = attempt;
     const timeoutMs =
       opts.deadlineAt === undefined
         ? perAttempt
         : Math.max(1_000, Math.min(perAttempt, opts.deadlineAt - Date.now()));
+    let attemptUsage: Usage = null;
     try {
       let out;
       if (rp.protocol === "anthropic-messages") {
@@ -939,7 +1022,7 @@ export async function runAgent(opts: {
           prompt,
           extraBody: rp.extraBody,
           timeoutMs,
-          maxTokens,
+          maxTokens: effectiveMaxTokens,
         });
       } else {
         out = await callOpenAICompatible({
@@ -952,10 +1035,11 @@ export async function runAgent(opts: {
           jsonMode: rp.jsonMode,
           extraBody: rp.extraBody,
           timeoutMs,
-          maxTokens,
+          maxTokens: effectiveMaxTokens,
         });
       }
       raw = out.text;
+      attemptUsage = out.usage;
       if (out.usage) spent = addUsage(spent, out.usage);
       lastShape = out.shape;
       if (raw && raw.trim()) break; // success
@@ -964,6 +1048,15 @@ export async function runAgent(opts: {
     } catch (e) {
       lastError = (e as Error).message;
       raw = "";
+    } finally {
+      // Release the input reservation and charge actual spend. When a provider
+      // omits usage, charge a conservative estimate so budgets cannot be
+      // bypassed by gateways that never report tokens.
+      const charged = attemptUsage
+        ? attemptUsage.in + attemptUsage.out
+        : estimatedInput + Math.ceil(String(raw || "").length / 3);
+      releaseBudgets(budgets, estimatedInput);
+      chargeBudgets(budgets, charged);
     }
     // With a fallback model waiting, a retired/unknown/out-of-quota model is
     // not worth retrying even when the gateway reports it as a 5xx: hand over
@@ -1210,6 +1303,9 @@ export async function runTextAgent(opts: {
   maxTokens?: number;
   sessionId: string;
   deadlineAt?: number;
+  runBudget?: TokenBudget;
+  agentBudget?: TokenBudget;
+  maxOutputTokens?: number;
 }): Promise<TextAgentResult> {
   const rp = resolveProvider(opts.provider, opts.keys, process.env as any, opts.sessionId);
   const started = Date.now();
@@ -1222,7 +1318,17 @@ export async function runTextAgent(opts: {
   }
   const maxAttempts = 1 + Math.min(Math.max(opts.provider.retries ?? 2, 0), 5);
   const perAttempt = (opts.provider.timeout_s ?? 420) * 1000;
-  const maxTokens = opts.maxTokens ?? 1000;
+  const extraMaxRaw = (opts.provider.extra_body as Record<string, unknown> | undefined)?.max_tokens;
+  const requestedMax = Math.max(
+    1,
+    typeof extraMaxRaw === "number" && Number.isFinite(extraMaxRaw) ? Math.floor(extraMaxRaw) : opts.maxTokens ?? 1000
+  );
+  const maxOutputCap =
+    typeof opts.maxOutputTokens === "number" && opts.maxOutputTokens > 0 ? Math.floor(opts.maxOutputTokens) : undefined;
+  const configuredMaxTokens = maxOutputCap ? Math.min(requestedMax, maxOutputCap) : requestedMax;
+  const prompt: PromptParts = { system: opts.system, blocks: [{ text: opts.user }] };
+  const estimatedInput = estimateTokens(`${opts.system}\n\n${opts.user}`);
+  const budgets = [opts.runBudget, opts.agentBudget];
   let spent: Usage = null;
   let raw = "";
   let lastError = "";
@@ -1233,26 +1339,46 @@ export async function runTextAgent(opts: {
   let emptyRetries = 0;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) break;
+    const available = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
+    if (available < estimatedInput + 1) {
+      const left = Number.isFinite(available) ? Math.max(0, Math.floor(available)) : "∞";
+      logWarning(
+        `Agent ${opts.agentName}: token budget exhausted before attempt ${attempt} ` +
+          `(need ~${estimatedInput} input + 1 output token(s), ${left} left).`
+      );
+      if (attempt === 1) {
+        const now = Date.now();
+        return { text: "", usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+      }
+      lastError = "token budget exhausted";
+      break;
+    }
+    reserveBudgets(budgets, estimatedInput);
+    const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
+    const effectiveMaxTokens = Number.isFinite(afterReserve)
+      ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
+      : configuredMaxTokens;
     attemptsMade = attempt;
     const timeoutMs =
       opts.deadlineAt === undefined
         ? perAttempt
         : Math.max(1_000, Math.min(perAttempt, opts.deadlineAt - Date.now()));
-    const prompt: PromptParts = { system: opts.system, blocks: [{ text: opts.user }] };
+    let attemptUsage: Usage = null;
     try {
       const out =
         rp.protocol === "anthropic-messages"
           ? await callAnthropic({
               apiKey: rp.apiKey, baseUrl: rp.baseUrl, endpointPath: rp.endpointPath, headers: rp.headers,
               model: opts.provider.model, prompt,
-              extraBody: rp.extraBody, timeoutMs, maxTokens,
+              extraBody: rp.extraBody, timeoutMs, maxTokens: effectiveMaxTokens,
             })
           : await callOpenAICompatible({
               apiKey: rp.apiKey, baseUrl: rp.baseUrl, endpointPath: rp.endpointPath, headers: rp.headers,
               model: opts.provider.model, prompt,
-              jsonMode: false, extraBody: rp.extraBody, timeoutMs, maxTokens,
+              jsonMode: false, extraBody: rp.extraBody, timeoutMs, maxTokens: effectiveMaxTokens,
             });
       raw = out.text;
+      attemptUsage = out.usage;
       if (out.usage) spent = addUsage(spent, out.usage);
       if (raw && raw.trim()) break;
       lastError = `empty content from ${opts.provider.model}`;
@@ -1260,6 +1386,12 @@ export async function runTextAgent(opts: {
     } catch (e) {
       lastError = (e as Error).message;
       raw = "";
+    } finally {
+      const charged = attemptUsage
+        ? attemptUsage.in + attemptUsage.out
+        : estimatedInput + Math.ceil(String(raw || "").length / 3);
+      releaseBudgets(budgets, estimatedInput);
+      chargeBudgets(budgets, charged);
     }
     if (attempt < maxAttempts && isRetryableError(lastError)) {
       if (lastError.startsWith("empty content")) {

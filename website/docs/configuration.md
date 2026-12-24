@@ -20,6 +20,9 @@ defaults:
   # Diff fetch: all PR files are paginated (up to 300 reviewed; the sticky
   # names any files skipped as binary/unrenderable or over the cap).
   max_runtime_s: 1200           # wall-clock budget for the whole run (default 1200)
+  max_tokens_per_run: 1000000   # token budget for the whole run (0 disables; default 1M)
+  max_tokens_per_agent: 250000  # token budget per agent across batches/attempts (0 disables; default 250k)
+  max_output_tokens: 16000      # hard per-call output ceiling (default 16000)
   max_concurrency: 4            # agents in flight per review (default 4)
   max_context_chars: 20000       # context budget per review (0 = diff only)
   context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
@@ -139,10 +142,10 @@ their instructions differ only in the tail.
 - **Visibility:** cache reads/writes appear in usage parsing, the benchmark
   usage table, and the sticky Models footer when the provider reports them.
 
-## Runtime budget
+## Runtime and token budgets
 
 A run's worst case is `reviews x agents x (1 + retries) x timeout_s`, which with
-the shipped defaults is tens of minutes. Two knobs bound it:
+the shipped defaults is tens of minutes. These knobs bound it:
 
 - `defaults.max_runtime_s` (30-14400, default 1200): once the budget is spent no
   further agent call is started, each per-attempt timeout is clamped to what is
@@ -150,6 +153,25 @@ the shipped defaults is tens of minutes. Two knobs bound it:
   verdict.
 - `defaults.max_concurrency` (1-32, default 4): caps agents in flight per review,
   so a large fan-out is shaped instead of burst.
+- `defaults.max_tokens_per_run` (default `1000000`, `0` disables): shared token
+  ledger for the whole run, across reviews, batches, retries, and fallback legs.
+- `defaults.max_tokens_per_agent` (default `250000`, `0` disables): per-agent
+  ledger across batches, retries, and fallback legs.
+- `defaults.max_output_tokens` (min 64, default `16000`): hard output ceiling per
+  provider call. Role defaults stay 2000 tokens for reviewers and 4000 for a
+  synthesizer; `extra_body.max_tokens` can request a different value but is
+  clamped to this ceiling.
+
+Before each attempt, OpenReview estimates the call's input tokens conservatively
+(~3 chars/token), reserves them against both token ledgers so concurrent calls
+cannot spend the same remaining budget, and clamps the call's output ceiling to
+what remains. After the attempt it releases the reservation and charges the
+provider's reported usage (or the conservative estimate when a gateway omits
+usage). A call that cannot fit even its estimated input + 1 output token is not
+made: the agent reports `budget-exhausted` (no ballot, visible in the sticky and
+logs) and the run continues unless nothing was reviewed. The sticky shows
+`Token budget: spent/limit run · per-agent max · output max` next to the usage
+footer, and names any agents stopped by the budget.
 
 An empty-but-successful response is retried once, not `retries` times: a model
 that keeps answering in a field we don't read will do so on attempt 3 too, and
