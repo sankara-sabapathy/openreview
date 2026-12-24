@@ -26,6 +26,7 @@ import {
   assertProviderRefs,
   AgentFailedError,
   addUsage,
+  cacheGroupKey,
   type Finding,
   type AgentOutcome,
   type Usage,
@@ -33,7 +34,7 @@ import {
 import type { Synthesis } from "./synthesis.js";
 import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
-import { loadConfig, runReviewAgents } from "./main.js";
+import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -117,16 +118,27 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
     const subDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
     const synthesize = review.main_mode !== "parallel";
-    const makeTask = (a: { name: string; provider: string; instructions: string }) => {
-      const provider = config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
+    const providerFor = (a: { provider: string }) =>
+      config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
+    const groupOf = (a: { provider: string }) => cacheGroupKey(providerFor(a), keys, process.env as any, sessionId);
+    const mainGroup = groupOf(mainDef);
+    const subGroups = subDefs.map(groupOf);
+    const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
+    const makeTask = (a: { name: string; provider: string; instructions: string }, isMain: boolean, subFlags = { diff: false, context: false }) => {
+      const provider = providerFor(a);
       return async (priorFindings?: string): Promise<BenchTask> => {
         const t0 = Date.now();
+        const flags = isMain
+          ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
+          : subFlags;
         try {
           const r = await runAgentWithFallback({
             agentName: a.name, providerName: a.provider, provider, instructions: a.instructions,
             diff: scopedDiff, lang: config.defaults.lang ?? "en", keys,
-            maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId, contextBlock, deadlineAt,
+            maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId,
+            contextBlock: priorFindings !== undefined ? undefined : contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
+            cacheDiff: flags.diff, cacheContext: flags.context,
           });
           return {
             findings: r.findings, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
@@ -144,8 +156,14 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       };
     };
-    const mainTask = makeTask(mainDef);
-    const subTasks = subDefs.map((a) => makeTask(a)).map((t) => () => t());
+    const mainTask = makeTask(mainDef, true);
+    const subEntries = subDefs.map((a, i) => {
+      const f = cachePlan.subs[i];
+      return { thunk: makeTask(a, false, f), warm: f.diff || f.context ? subGroups[i] : undefined };
+    });
+    const subTasks = subEntries.map((e) => () => e.thunk());
+    const mainWarmGroup =
+      !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
     // Same orchestrator as production: subagents fan out, then `main` verifies
     // and synthesizes their findings when main_mode is synthesize (default).
     const { results, findings: merged } = await runReviewAgents({
@@ -154,6 +172,8 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       synthesize,
       maxConcurrency: config.defaults.max_concurrency ?? 4,
       dedupeSubFindings: review.verdict.deduplicate,
+      subWarmGroups: subEntries.map((e) => e.warm),
+      mainWarmGroup,
     });
     let fs = merged;
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);

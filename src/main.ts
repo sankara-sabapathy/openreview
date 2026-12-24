@@ -22,6 +22,7 @@ import {
   type AgentOutcome,
   type Usage,
   addUsage,
+  cacheGroupKey,
 } from "./providers.js";
 import {
   matchesAny, filterIgnored, dedupeFindings, applySuppression, combineVerdicts, combineBallots,
@@ -367,6 +368,78 @@ export function selectInlineFindings(
  * - parallel (or no runnable main): every agent in one pool, findings unioned.
  * `results` always lists main first, then subagents, matching declaration order.
  */
+export type PromptCacheFlags = { diff: boolean; context: boolean };
+
+/** Decide which shared evidence blocks are actually reused by another
+ * same-model call. Caching only blocks with real reuse keeps a lone call (or
+ * a block used once) from paying an explicit cache-write premium.
+ * - subs: diff is shared with same-group siblings and with main; context is
+ *   shared among same-group subs (and with main only in parallel mode).
+ * - main plain (no findings): uses diff+context, reading what subs warmed.
+ * - main synth: never gets context, so only the diff can hit. */
+export function planPromptCache(opts: {
+  mainGroup?: string;
+  subGroups: (string | undefined)[];
+  parallel: boolean;
+}): { mainSynth: PromptCacheFlags; mainPlain: PromptCacheFlags; subs: PromptCacheFlags[] } {
+  const main = opts.mainGroup ?? "";
+  const subs = opts.subGroups.map((g) => g ?? "");
+  const sameSubs = (g: string) => (g ? subs.filter((x) => x === g).length : 0);
+  const mainSubs = sameSubs(main);
+  const subFlags = subs.map((g): PromptCacheFlags => {
+    if (!g) return { diff: false, context: false };
+    const same = sameSubs(g);
+    const withMain = same + (main === g ? 1 : 0);
+    if (opts.parallel) return { diff: withMain >= 2, context: withMain >= 2 };
+    return { diff: withMain >= 2, context: same >= 2 };
+  });
+  const mainPlain: PromptCacheFlags = opts.parallel
+    ? { diff: mainSubs >= 1, context: mainSubs >= 1 }
+    : { diff: mainSubs >= 1, context: mainSubs >= 2 };
+  return { mainSynth: { diff: mainPlain.diff, context: false }, mainPlain, subs: subFlags };
+}
+
+/** Bounded pool with one cache-warming call per same-group batch. Siblings in
+ * a group wait for the first call to finish (writing the provider cache)
+ * before starting, so they read the prefix instead of all missing together. */
+async function runWithWarmup<T>(
+  items: { run: () => Promise<T>; group?: string }[],
+  limit: number
+): Promise<T[]> {
+  if (items.length === 0) return [];
+  const counts = new Map<string, number>();
+  for (const it of items) if (it.group) counts.set(it.group, (counts.get(it.group) ?? 0) + 1);
+  const multi = new Set([...counts].filter(([, n]) => n > 1).map(([g]) => g));
+  const firstOfGroup = new Set<number>();
+  const seen = new Set<string>();
+  items.forEach((it, i) => {
+    if (it.group && multi.has(it.group) && !seen.has(it.group)) {
+      seen.add(it.group);
+      firstOfGroup.add(i);
+    }
+  });
+  const out = new Array<T>(items.length);
+  const indexed = items.map((it, i) => ({ it, i }));
+  // Wave 1: one warmer per shared group + every task with no siblings (they
+  // need no warm-up and must not wait behind another group's warmer).
+  const wave1 = indexed.filter(
+    ({ it, i }) => !it.group || !multi.has(it.group) || firstOfGroup.has(i)
+  );
+  // Wave 2: siblings that should read the prefix warmed by wave 1.
+  const wave2 = indexed.filter(
+    ({ it, i }) => it.group && multi.has(it.group) && !firstOfGroup.has(i)
+  );
+  for (const wave of [wave1, wave2]) {
+    await runPooled(
+      wave.map(({ it, i }) => async () => {
+        out[i] = await it.run();
+      }),
+      limit
+    );
+  }
+  return out;
+}
+
 export async function runReviewAgents<R extends { findings: Finding[]; synthesis?: Synthesis }>(opts: {
   main: ((priorFindings?: string) => Promise<R>) | null;
   subs: (() => Promise<R>)[];
@@ -375,6 +448,10 @@ export async function runReviewAgents<R extends { findings: Finding[]; synthesis
   /** Collapse duplicate subagent findings before handing them to the
    * synthesizer (the final dedupe still runs after synthesis). */
   dedupeSubFindings?: boolean;
+  /** Same-model cache groups for warm-once fan-out (M3). Only groups with
+   * real cache flags need a group id; omitted = no warm-up needed. */
+  mainWarmGroup?: string;
+  subWarmGroups?: (string | undefined)[];
 }): Promise<{
   results: R[];
   findings: Finding[];
@@ -385,10 +462,14 @@ export async function runReviewAgents<R extends { findings: Finding[]; synthesis
 }> {
   const { main, subs, synthesize, maxConcurrency } = opts;
   if (!synthesize || !main) {
-    const results = await runPooled(main ? [() => main(), ...subs] : subs, maxConcurrency);
+    const items = main
+      ? [{ run: () => main(), group: opts.mainWarmGroup }, ...subs.map((run, i) => ({ run, group: opts.subWarmGroups?.[i] }))]
+      : subs.map((run, i) => ({ run, group: opts.subWarmGroups?.[i] }));
+    const results = await runWithWarmup(items, maxConcurrency);
     return { results, findings: results.flatMap((r) => r.findings), dismissed: [], reported: 0 };
   }
-  const subResults = await runPooled(subs, maxConcurrency);
+  const subItems = subs.map((run, i) => ({ run, group: opts.subWarmGroups?.[i] }));
+  const subResults = await runWithWarmup(subItems, maxConcurrency);
   const subFindings = subResults.flatMap((r) => r.findings);
   const deduped = opts.dedupeSubFindings ? dedupeFindings(subFindings) : subFindings;
   const labeled = labelFindings(deduped);
@@ -949,11 +1030,24 @@ export async function run(): Promise<void> {
       const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
       const subDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
       const synthesize = review.main_mode !== "parallel";
+      const groupOf = (a: { provider: string }): string | undefined => {
+        let prov = config.providers[a.provider];
+        if (!prov) {
+          if (!a.provider.includes(".")) return undefined;
+          prov = resolveDottedProvider(config.providers, a.provider).config;
+        }
+        return cacheGroupKey(prov, keys, process.env as any, sessionId);
+      };
+      const mainGroup = groupOf(mainDef);
+      const subGroups = subDefs.map(groupOf);
+      const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
+      const sharing = cachePlan.subs.filter((f) => f.diff || f.context).length;
       logInfo(
         `Review ${review.id}: launching ${1 + subDefs.length} agent(s) [${[mainDef, ...subDefs]
           .map((a) => `${a.name}/${a.provider}`)
           .join(", ")}] on ${scopedFiles.length} file(s), strategy=${review.strategy}, ` +
           `main_mode=${synthesize ? "synthesize" : "parallel"}` +
+          (sharing > 0 ? `, cache-sharing subagents=${sharing}` : "") +
           (priorReview ? `, incremental carry (${priorRender!.shown}/${priorRender!.total} prior findings)` : "")
       );
       // Thunks, not promises: runAgent must not start until the pool allows it
@@ -962,7 +1056,8 @@ export async function run(): Promise<void> {
       // known only once the subagents have finished.
       const makeTask = (
         a: { name: string; provider: string; instructions: string },
-        isMain: boolean
+        isMain: boolean,
+        subFlags: PromptCacheFlags = { diff: false, context: false }
       ): ((priorFindings?: string) => Promise<TaskResult>) | null => {
         let provider = config.providers[a.provider];
         if (!provider) {
@@ -1048,6 +1143,9 @@ export async function run(): Promise<void> {
           };
         };
         return async (priorFindings?: string) => {
+          const flags = isMain
+            ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
+            : subFlags;
           const callBatch = (i: number) =>
             runAgentWithFallback({
               agentName: a.name,
@@ -1068,6 +1166,8 @@ export async function run(): Promise<void> {
               // inherits each finding's status through its cited sources.
               priorReview: !isMain ? priorReview : undefined,
               suggestFixes: review.suggest_fixes ?? true,
+              cacheDiff: flags.diff,
+              cacheContext: flags.context,
             });
           const toTask = (result: Awaited<ReturnType<typeof callBatch>>): TaskResult => ({
             findings: result.findings,
@@ -1114,20 +1214,28 @@ export async function run(): Promise<void> {
           return mergeResults(parts);
         };
       };
-      const subTasks = subDefs
-        .map((a) => makeTask(a, false))
-        .filter((t): t is (p?: string) => Promise<TaskResult> => t !== null)
-        .map((t) => () => t());
+      const subEntries: { thunk: (p?: string) => Promise<TaskResult>; warm?: string }[] = [];
+      subDefs.forEach((a, i) => {
+        const thunk = makeTask(a, false, cachePlan.subs[i]);
+        if (!thunk) return;
+        const f = cachePlan.subs[i];
+        subEntries.push({ thunk, warm: f.diff || f.context ? subGroups[i] : undefined });
+      });
+      const subTasks = subEntries.map((e) => () => e.thunk());
+      const subWarmGroups = subEntries.map((e) => e.warm);
       const mainTask = makeTask(mainDef, true);
-      // Bounded fan-out (issue #51): run at most `max_concurrency` agents at a
-      // time instead of bursting every agent at the provider at once. The
-      // thunk is what makes the cap real — see runPooled.
+      const mainWarmGroup =
+        !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
+      // Bounded fan-out (issue #51), with one warm-up call per same-model
+      // group (M3) so siblings read the cached prefix instead of all missing.
       const { results, findings: merged, dismissed, synthesis, reported } = await runReviewAgents({
         main: mainTask,
         subs: subTasks,
         synthesize,
         maxConcurrency,
         dedupeSubFindings: review.verdict.deduplicate,
+        subWarmGroups,
+        mainWarmGroup,
       });
       let findings = merged;
       if (synthesis) {

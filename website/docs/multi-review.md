@@ -37,9 +37,11 @@ global_verdict:
   findings and is floored like any partial review. If subagents found nothing
   (or there are none), `main` runs as a plain reviewer with no synthesizer prose
   or summary; the lead still gets an independent look. The cost is latency:
-  `main` waits for the slowest subagent. Set `main_mode: parallel` to run
-  `main` alongside the subagents as one more reviewer (the behavior before
-  0.13), with no summary or walkthrough.
+  `main` waits for the slowest subagent, and same-model siblings share a
+  prompt-cache warm-up call (one runs first so the others read its cached
+  prefix). Set `main_mode: parallel` to run `main` alongside the subagents as
+  one more reviewer (the behavior before 0.13), with no summary or
+  walkthrough.
 - Each agent in a review casts one **ballot**: its own verdict over its own findings (`mode` + `min_severity`). `strategy` combines them:
   `any` = most severe ballot wins (identical to the old pooled behavior), `all` = unanimous to escalate, `majority` =
   median ballot (even-count ties break toward more severe). A finding the synthesizer merged from

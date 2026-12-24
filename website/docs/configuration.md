@@ -113,6 +113,32 @@ reviews:
     max_context_chars: 20000   # per-review budget override
 ```
 
+## Prompt caching
+
+Every call is laid out for provider prefix caching: one shared system contract
+first, then the diff block, then the optional context block, and finally the
+role-specific instructions, schema, findings, and reminders. Sibling agents on
+the same model/batch share the system/diff/context prefix byte-for-byte while
+their instructions differ only in the tail.
+
+- **Only reused blocks are explicitly cached.** The diff is marked cacheable
+  when another same-model call consumes it (siblings, parallel main, or the
+  synthesizer); context is marked only when at least two same-model calls on
+  that batch use it. A lone frugal call sends no `cache_control` markers and
+  does not pay a cache-write premium. OpenAI caching is provider-managed; the
+  same stable layout enables automatic prefix hits without extra markers.
+- **Warm once, then fan out.** For a same-model group sharing a prefix, one
+  call runs first to write the provider cache and its siblings start after it
+  finishes, so they read the prefix instead of all missing together. Ungrouped
+  agents are not delayed behind another group's warm-up. In synthesize mode
+  `main` already runs after the subagents, so it reads the warmed diff prefix.
+- **Gateways that reject markers still work.** If an Anthropic-protocol gateway
+  returns 400/422 mentioning `cache_control`, OpenReview warns and retries that
+  call once without markers (the rejected request was not processed). A gateway
+  that silently strips them reports no cache tokens instead of breaking.
+- **Visibility:** cache reads/writes appear in usage parsing, the benchmark
+  usage table, and the sticky Models footer when the provider reports them.
+
 ## Runtime budget
 
 A run's worst case is `reviews x agents x (1 + retries) x timeout_s`, which with

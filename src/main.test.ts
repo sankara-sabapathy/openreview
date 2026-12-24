@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runPooled, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode } from "./main.js";
+import { runPooled, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode, planPromptCache } from "./main.js";
 
 describe("runPooled (issue #51)", () => {
   it("preserves result order regardless of completion order", async () => {
@@ -144,6 +144,45 @@ describe("getPrDiff (issue #50)", () => {
     const moved = await getPrDiff(mk(["old", "new"]), "o", "r", 1, undefined);
     assert.equal(moved.headSha, "new");
     assert.equal(moved.stale, true);
+  });
+});
+
+describe("planPromptCache (M3)", () => {
+  it("marks diff and context only when another same-model call reuses them", () => {
+    // Two same-model subs + main: diff shared by all, context by the two subs;
+    // synth omits context; a no-findings main plain can read warmed context.
+    const plan = planPromptCache({ mainGroup: "g", subGroups: ["g", "g"], parallel: false });
+    assert.deepEqual(plan.subs, [
+      { diff: true, context: true },
+      { diff: true, context: true },
+    ]);
+    assert.deepEqual(plan.mainSynth, { diff: true, context: false });
+    assert.deepEqual(plan.mainPlain, { diff: true, context: true });
+  });
+
+  it("one sub + main sharing only diff does not cache context used once", () => {
+    const plan = planPromptCache({ mainGroup: "g", subGroups: ["g"], parallel: false });
+    assert.deepEqual(plan.subs, [{ diff: true, context: false }]);
+    assert.deepEqual(plan.mainSynth, { diff: true, context: false });
+    assert.deepEqual(plan.mainPlain, { diff: true, context: false });
+  });
+
+  it("single agent or different models cache nothing", () => {
+    assert.deepEqual(planPromptCache({ mainGroup: "g", subGroups: [], parallel: false }).mainPlain, {
+      diff: false, context: false,
+    });
+    const diffModels = planPromptCache({ mainGroup: "a", subGroups: ["b", "b"], parallel: false });
+    assert.deepEqual(diffModels.mainSynth, { diff: false, context: false });
+    assert.deepEqual(diffModels.subs, [
+      { diff: true, context: true }, // two subs on b share with each other
+      { diff: true, context: true },
+    ]);
+  });
+
+  it("parallel mode counts main as a context sharer for the sub group", () => {
+    const plan = planPromptCache({ mainGroup: "g", subGroups: ["g"], parallel: true });
+    assert.deepEqual(plan.subs, [{ diff: true, context: true }]);
+    assert.deepEqual(plan.mainPlain, { diff: true, context: true });
   });
 });
 
