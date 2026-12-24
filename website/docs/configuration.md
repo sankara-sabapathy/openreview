@@ -23,6 +23,8 @@ defaults:
   max_tokens_per_run: 1000000   # token budget for the whole run (0 disables; default 1M)
   max_tokens_per_agent: 250000  # token budget per agent across batches/attempts (0 disables; default 250k)
   max_output_tokens: 16000      # hard per-call output ceiling (default 16000)
+  effort: auto                  # auto | frugal | standard | deep (default auto)
+  analyzers: true               # built-in deterministic secret/pattern scan
   max_concurrency: 4            # agents in flight per review (default 4)
   max_context_chars: 20000       # context budget per review (0 = diff only)
   context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
@@ -52,6 +54,7 @@ reviews:
   - id: general-quality
     if_paths: ["**"] # which files this review SEES (the diff is scoped to these, too)
     main_mode: synthesize # default: main runs after the subagents and merges their findings; `parallel` = main is one more reviewer
+    # effort: auto # per-review override: auto | frugal | standard | deep
     # incremental: false # default: on synchronize, review head-vs-last-reviewed-SHA and
     # carry prior findings for fix validation (see multi-review); /review always runs full
     # suggest_fixes: false # default true: agents attach full replacement lines, rendered
@@ -63,6 +66,8 @@ reviews:
       - name: correctness
         provider: go
         instructions: "Bugs, race conditions, missing tests."
+        # if_paths: ["src/**", "tests/**"] # specialist scope: skip + scope evidence by path
+        # context_files: ["src/types.ts"]   # extra explicit context for this agent
     verdict:
       mode: comment # comment | approve | request_changes
       min_severity: medium # suggestion | medium | high
@@ -115,6 +120,61 @@ reviews:
     context_mode: auto         # auto | full | off (default auto)
     max_context_chars: 20000   # per-review budget override
 ```
+
+## Effort routing and specialist scopes
+
+`effort` defaults to `auto`: a deterministic triage (no model call) looks at the
+changed paths and diff size:
+
+- **low risk** — only docs/assets/lockfiles changed → `frugal`: subagents are
+  skipped and `main` reviews as a plain single agent.
+- **medium risk** — ordinary code/config changes → `standard`: the review's
+  configured agents run as written.
+- **high risk** — sensitive paths (auth, security, crypto, sessions, payments,
+  migrations, infra, workflows, manifests/env/key files) or >400 changed lines
+  → `deep`: all configured agents run and the extended analyzer rules are on.
+
+Set `effort` per review (or in `defaults`) to `frugal`, `standard`, or `deep` to
+override triage. Non-standard routing decisions are logged and shown on the
+sticky; duplicate review definitions and duplicate subagent definitions are
+skipped with a warning.
+
+Subagents can declare their own evidence scope:
+
+```yaml
+subagents:
+  - name: correctness
+    provider: go
+    instructions: "Bugs, races, null handling."
+    if_paths: ["src/**", "tests/**"]       # only matching changed files; no matches = no call
+    context_files: ["src/types.ts"]        # adds to review context_files for this agent
+  - name: performance
+    provider: go
+    instructions: "N+1 queries, hot loops."
+    if_paths: ["src/**/*.ts", "src/**/*.tsx"]
+```
+
+`if_paths` on a subagent filters both the diff and the context built for that
+agent; if nothing matches, the agent makes no provider call. `main` always gets
+the review's own `if_paths` scope (its `if_paths` is not used; `context_files`
+does apply to it). `context_files` on any agent adds explicit files/globs on top
+of the review-level list.
+
+## Built-in analyzers
+
+When `defaults.analyzers` is true (default), a deterministic scan of added lines
+runs before agents. It never executes code and never echoes a matched secret:
+
+- always: private keys, AWS access keys, GitHub/Slack tokens, conservative
+  hardcoded-credential assignments;
+- deep effort only: SQL template-string interpolation and
+  `rejectUnauthorized: false`.
+
+Exact `file:line` findings are passed to agents as `<analyzer_evidence>` (inside
+the normal context budget) and merged into the final review without a model
+call; the same-category model finding on the same file/line is dropped in favor
+of the deterministic one. Analyzer findings go through the same grounding,
+suppression, dedupe, noise, and budget logic as any other finding.
 
 ## Prompt caching
 

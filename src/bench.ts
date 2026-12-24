@@ -36,6 +36,8 @@ import type { Synthesis } from "./synthesis.js";
 import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
+import { planEffort, agentSignature } from "./routing.js";
+import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -105,31 +107,78 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const scopedFiles = inScope.filter((f) => matchesAny(f, review.if_paths));
     if (scopedFiles.length === 0) continue;
     const scopedDiff = scopeDiff(scopedFiles, parsed, inScope.length);
+    const effortPlan = planEffort(scopedFiles, scopedDiff, review.effort ?? config.defaults.effort ?? "auto");
     const contextMode = resolveContextMode(review, config.defaults);
     const changedRanges = new Map<string, [number, number][]>();
     for (const p of parsed) {
       changedRanges.set(p.file, parseHunkRanges(p.patch).map((r) => [r.start, r.end] as [number, number]));
     }
-    const { block: contextBlock } = buildContextBlock({
-      repoRoot,
-      scopedFiles,
-      contextFiles: review.context_files,
-      includeFullFiles: contextMode === "full",
-      mode: contextMode,
-      changedRanges,
-      maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
-      ignore,
-    }, repoIndex);
-    const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
-    const subDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
-    const synthesize = review.main_mode !== "parallel";
+    const analyzerFindings = config.defaults.analyzers
+      ? analyzeDiff(parsed, scopedFiles, { level: effortPlan.analyzerLevel })
+      : [];
     const providerFor = (a: { provider: string }) =>
       config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
-    const groupOf = (a: { provider: string }) => cacheGroupKey(providerFor(a), keys, process.env as any, sessionId);
-    const mainGroup = groupOf(mainDef);
-    const subGroups = subDefs.map(groupOf);
+    const baseGroupOf = (a: { provider: string }) =>
+      cacheGroupKey(providerFor(a), keys, process.env as any, sessionId);
+    type BenchScope = {
+      def: { name: string; provider: string; instructions: string; if_paths?: string[]; context_files?: string[] };
+      files: string[];
+      diff: string;
+      contextBlock: string;
+      group: string;
+    };
+    const buildScope = (
+      def: BenchScope["def"],
+      files: string[],
+      contextFiles: string[]
+    ): BenchScope => {
+      const sameFiles =
+        files.length === scopedFiles.length && files.every((f, i) => f === scopedFiles[i]);
+      const diff = sameFiles ? scopedDiff : scopeDiff(files, parsed, inScope.length);
+      const allowed = new Set(files);
+      const evidence = renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file)));
+      const contextBlock = buildContextBlock({
+        repoRoot,
+        scopedFiles: files,
+        contextFiles,
+        includeFullFiles: contextMode === "full",
+        mode: contextMode,
+        changedRanges,
+        extraEvidence: evidence || undefined,
+        maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
+        ignore,
+      }, repoIndex).block;
+      const group = `${baseGroupOf(def)}|${JSON.stringify([files.slice().sort(), contextFiles.slice().sort()])}`;
+      return { def, files, diff, contextBlock, group };
+    };
+    const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
+    const mainScope = buildScope(mainDef, scopedFiles, [...review.context_files, ...(mainDef.context_files ?? [])]);
+    const rawSubDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
+    const seenSubSigs = new Set<string>();
+    const uniqueSubDefs = rawSubDefs.filter((s) => {
+      const sig = agentSignature(s);
+      if (seenSubSigs.has(sig)) return false;
+      seenSubSigs.add(sig);
+      return true;
+    });
+    const subScopes: BenchScope[] = [];
+    if (effortPlan.effort !== "frugal") {
+      for (const s of uniqueSubDefs) {
+        let files = scopedFiles;
+        if (s.if_paths && s.if_paths.length > 0) {
+          files = scopedFiles.filter((f) => matchesAny(f, s.if_paths!));
+          if (files.length === 0) continue;
+        }
+        subScopes.push(buildScope(s, files, [...review.context_files, ...(s.context_files ?? [])]));
+      }
+    }
+    const subDefs = subScopes.map((s) => s.def);
+    const synthesize = review.main_mode !== "parallel";
+    const mainGroup = mainScope.group;
+    const subGroups = subScopes.map((s) => s.group);
     const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
-    const makeTask = (a: { name: string; provider: string; instructions: string }, isMain: boolean, subFlags = { diff: false, context: false }) => {
+    const makeTask = (scope: BenchScope, isMain: boolean, subFlags = { diff: false, context: false }) => {
+      const a = scope.def;
       const provider = providerFor(a);
       const agentBudget = createTokenBudget(maxTokensPerAgent);
       return async (priorFindings?: string): Promise<BenchTask> => {
@@ -140,9 +189,9 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         try {
           const r = await runAgentWithFallback({
             agentName: a.name, providerName: a.provider, provider, instructions: a.instructions,
-            diff: scopedDiff, lang: config.defaults.lang ?? "en", keys,
+            diff: scope.diff, lang: config.defaults.lang ?? "en", keys,
             maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId,
-            contextBlock: priorFindings !== undefined ? undefined : contextBlock, deadlineAt,
+            contextBlock: priorFindings !== undefined ? undefined : scope.contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
             cacheDiff: flags.diff, cacheContext: flags.context,
             runBudget, agentBudget, maxOutputTokens,
@@ -163,10 +212,10 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       };
     };
-    const mainTask = makeTask(mainDef, true);
-    const subEntries = subDefs.map((a, i) => {
+    const mainTask = makeTask(mainScope, true);
+    const subEntries = subScopes.map((scope, i) => {
       const f = cachePlan.subs[i];
-      return { thunk: makeTask(a, false, f), warm: f.diff || f.context ? subGroups[i] : undefined };
+      return { thunk: makeTask(scope, false, f), warm: f.diff || f.context ? subGroups[i] : undefined };
     });
     const subTasks = subEntries.map((e) => () => e.thunk());
     const mainWarmGroup =
@@ -182,7 +231,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       subWarmGroups: subEntries.map((e) => e.warm),
       mainWarmGroup,
     });
-    let fs = merged;
+    let fs = mergeAnalyzerFindings(merged, analyzerFindings);
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);
     fs = applyNoiseControls(fs, resolveNoise({
       profile: review.profile ?? config.defaults.profile,

@@ -37,6 +37,8 @@ import { initLogger, logInfo, logWarning, logDebug } from "./logger.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { authorizeTrigger } from "./authorize.js";
 import { labelFindings, renderPriorFindings, mergeSynthesis, type Synthesis } from "./synthesis.js";
+import { planEffort, agentSignature, reviewSignature } from "./routing.js";
+import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
 
 const CONFIG_CANDIDATES = [
   ".github/openreview.yml",
@@ -888,7 +890,17 @@ export async function run(): Promise<void> {
     /** Reviews whose diff was batched or partly left out, for the sticky. */
     const diffCoverage: string[] = [];
     const incIgnore = config.defaults.ignore ?? [];
+    const seenReviewSignatures = new Set<string>();
+    const routingNotes: string[] = [];
     for (const review of config.reviews) {
+      // Duplicate review definitions (same scope/agents/settings) would redo
+      // identical model work; skip the later copy and say so.
+      const reviewSig = reviewSignature(review, config.defaults);
+      if (seenReviewSignatures.has(reviewSig)) {
+        logWarning(`Review ${review.id}: identical to an earlier review; skipped duplicate coverage.`);
+        continue;
+      }
+      seenReviewSignatures.add(reviewSig);
       const prior = priorByReview.get(review.id) ?? null;
       const fullScoped = inScope.filter((f) => matchesAny(f, review.if_paths));
       const incFiles = incDiff ? filterIgnored(incDiff.fileNames, incIgnore) : null;
@@ -947,45 +959,17 @@ export async function run(): Promise<void> {
       // additive diff instead (issue #18).
       const useParsed = incActive ? parsedInc : parsedDiff;
       const scopedDiff = scopeDiff(scopedFiles, useParsed, baseFiles.length);
-      // Big diffs are split into ranked batches (one sequential model call
-      // per batch) instead of silently dropping everything past
-      // max_diff_chars. Small diffs keep the exact single-diff prompt.
-      const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
-      let diffBatches: { diff: string; files: string[] }[];
-      if (scopedDiff.length <= maxDiffChars) {
-        diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
-      } else {
-        // Leaves room for the batch note so the agent's cut never lands in a patch.
-        const plan = planDiffBatches(
-          scopedFiles,
-          useParsed,
-          maxDiffChars - 300,
-          config.defaults.max_diff_batches ?? 3
-        );
-        const n = plan.batches.length;
-        diffBatches = plan.batches.map((batchFiles, i) => ({
-          files: batchFiles,
-          diff:
-            `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
-            scopeDiff(batchFiles, useParsed, 0),
-        }));
-        if (diffBatches.length === 0) diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
-        const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
-        if (n > 1 || plan.leftOut.length > 0 || plan.oversized.length > 0) {
-          const names = (list: string[]) =>
-            list.slice(0, 10).map((f) => `\`${f}\``).join(", ") +
-            (list.length > 10 ? `, and ${list.length - 10} more` : "");
-          let facts = `reviewed ${reviewed} of ${scopedFiles.length} files in ${n} batch(es)`;
-          if (plan.leftOut.length > 0) facts += `; left out: ${names(plan.leftOut)}`;
-          if (plan.oversized.length > 0) facts += `; cut inside: ${names(plan.oversized)}`;
-          diffCoverage.push(`\`${review.id}\` ${facts}`);
-          logWarning(`Review ${review.id}: ${facts}.`);
-        }
-      }
-      logDebug(
-        `Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
-          `(${scopedDiff.length} chars)`
+      // M5: cheap deterministic triage decides effort before any model call.
+      const configuredEffort = review.effort ?? config.defaults.effort ?? "auto";
+      const effortPlan = planEffort(scopedFiles, scopedDiff, configuredEffort);
+      logInfo(
+        `Review ${review.id}: triage risk=${effortPlan.risk} (${effortPlan.reasons.join("; ")}), effort=${effortPlan.effort}`
       );
+      if (effortPlan.effort !== "standard") {
+        routingNotes.push(
+          `> 🧭 \`${review.id}\`: effort \`${effortPlan.effort}\` (risk ${effortPlan.risk}: ${effortPlan.reasons.join("; ")})`
+        );
+      }
       // Cross-file context (issue #20): selected evidence per batch, budgeted.
       // A /review checkout without the PR head keeps the old no-full-files path
       // (callers/context_files still allowed; stale changed files are not sent).
@@ -995,21 +979,77 @@ export async function run(): Promise<void> {
       for (const p of useParsed) {
         changedRanges.set(p.file, parseHunkRanges(p.patch).map((r) => [r.start, r.end] as [number, number]));
       }
-      // Build one context block per batch, not one for the whole review: a
-      // batch's agents should only pay for (and be distracted by) its files.
-      const contextBlocks = diffBatches.map((batch) =>
-        buildContextBlock({
-          repoRoot: process.cwd(),
-          scopedFiles: batch.files,
-          contextFiles: review.context_files,
-          includeFullFiles,
-          mode: contextMode,
-          changedRanges,
-          maxContextChars:
-            review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
-          ignore: config.defaults.ignore ?? [],
-        }, repoIndex).block
-      );
+      // Built-in analyzers run once per review on this review's scoped files;
+      // their exact findings are evidence for agents and also merged into the
+      // final review deterministically (no model call).
+      const analyzerFindings = config.defaults.analyzers
+        ? analyzeDiff(useParsed, scopedFiles, { level: effortPlan.analyzerLevel })
+        : [];
+      if (analyzerFindings.length > 0) {
+        logInfo(`Review ${review.id}: built-in analyzers found ${analyzerFindings.length} deterministic finding(s).`);
+      }
+      type ReviewView = {
+        files: string[];
+        batches: { diff: string; files: string[] }[];
+        contexts: string[];
+        key: string;
+      };
+      // Build a diff/context view for one evidence scope (whole review or a
+      // specialist's if_paths slice). Big diffs are batched per view; context
+      // is built per batch and includes only analyzer evidence for that batch.
+      const buildView = (files: string[], label: string, contextFiles: string[]): ReviewView => {
+        const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
+        const viewDiff = scopeDiff(files, useParsed, baseFiles.length);
+        let batches: { diff: string; files: string[] }[];
+        if (viewDiff.length <= maxDiffChars) {
+          batches = [{ diff: viewDiff, files }];
+        } else {
+          // Leaves room for the batch note so the agent's cut never lands in a patch.
+          const plan = planDiffBatches(
+            files,
+            useParsed,
+            maxDiffChars - 300,
+            config.defaults.max_diff_batches ?? 3
+          );
+          const n = plan.batches.length;
+          batches = plan.batches.map((batchFiles, i) => ({
+            files: batchFiles,
+            diff:
+              `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
+              scopeDiff(batchFiles, useParsed, 0),
+          }));
+          if (batches.length === 0) batches = [{ diff: viewDiff, files }];
+          const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
+          if (n > 1 || plan.leftOut.length > 0 || plan.oversized.length > 0) {
+            const names = (list: string[]) =>
+              list.slice(0, 10).map((f) => `\`${f}\``).join(", ") +
+              (list.length > 10 ? `, and ${list.length - 10} more` : "");
+            let facts = `reviewed ${reviewed} of ${files.length} files in ${n} batch(es)`;
+            if (plan.leftOut.length > 0) facts += `; left out: ${names(plan.leftOut)}`;
+            if (plan.oversized.length > 0) facts += `; cut inside: ${names(plan.oversized)}`;
+            diffCoverage.push(`\`${label}\` ${facts}`);
+            logWarning(`Review ${label}: ${facts}.`);
+          }
+        }
+        logDebug(`Review ${label}: ${files.length}/${baseFiles.length} scoped file(s) sent (${viewDiff.length} chars)`);
+        const contexts = batches.map((batch) => {
+          const allowed = new Set(batch.files);
+          const evidence = renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file)));
+          return buildContextBlock({
+            repoRoot: process.cwd(),
+            scopedFiles: batch.files,
+            contextFiles,
+            includeFullFiles,
+            mode: contextMode,
+            changedRanges,
+            extraEvidence: evidence || undefined,
+            maxContextChars:
+              review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
+            ignore: config.defaults.ignore ?? [],
+          }, repoIndex).block;
+        });
+        return { files, batches, contexts, key: JSON.stringify([files.slice().sort(), contextFiles.slice().sort()]) };
+      };
       type TaskResult = {
         findings: Finding[];
         usage: Usage;
@@ -1039,8 +1079,46 @@ export async function run(): Promise<void> {
           }
         : undefined;
       const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
-      const subDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
+      const rawSubDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
       const synthesize = review.main_mode !== "parallel";
+      // Identical subagent definitions are duplicate coverage: run once.
+      const seenSubSigs = new Set<string>();
+      const uniqueSubDefs = rawSubDefs.filter((s) => {
+        const sig = agentSignature(s);
+        if (seenSubSigs.has(sig)) {
+          logWarning(`Review ${review.id}: subagent ${s.name} duplicates earlier coverage; skipped.`);
+          return false;
+        }
+        seenSubSigs.add(sig);
+        return true;
+      });
+      const routedSubDefs = effortPlan.effort === "frugal" ? [] : uniqueSubDefs;
+      if (effortPlan.effort === "frugal" && uniqueSubDefs.length > 0) {
+        logInfo(`Review ${review.id}: frugal effort — skipping ${uniqueSubDefs.length} subagent(s); main runs as a plain reviewer.`);
+      }
+      const mainContextFiles = [...review.context_files, ...(mainDef.context_files ?? [])];
+      const mainView = buildView(scopedFiles, review.id, mainContextFiles);
+      // Specialist evidence scopes: resolve each subagent's if_paths to a
+      // scoped view; zero matching files = no call for that specialist.
+      const subDefs: typeof rawSubDefs = [];
+      const subViews: ReviewView[] = [];
+      for (const s of routedSubDefs) {
+        let files = scopedFiles;
+        if (s.if_paths && s.if_paths.length > 0) {
+          files = scopedFiles.filter((f) => matchesAny(f, s.if_paths!));
+          if (files.length === 0) {
+            logInfo(`Review ${review.id}: subagent ${s.name} skipped — no changed files match its if_paths.`);
+            continue;
+          }
+        }
+        const ctxFiles = [...review.context_files, ...(s.context_files ?? [])];
+        const sameScope =
+          files.length === scopedFiles.length &&
+          files.every((f, i) => f === scopedFiles[i]) &&
+          JSON.stringify(ctxFiles) === JSON.stringify(mainContextFiles);
+        subDefs.push(s);
+        subViews.push(sameScope ? mainView : buildView(files, `${review.id}/${s.name}`, ctxFiles));
+      }
       const groupOf = (a: { provider: string }): string | undefined => {
         let prov = config.providers[a.provider];
         if (!prov) {
@@ -1049,8 +1127,9 @@ export async function run(): Promise<void> {
         }
         return cacheGroupKey(prov, keys, process.env as any, sessionId);
       };
-      const mainGroup = groupOf(mainDef);
-      const subGroups = subDefs.map(groupOf);
+      const scopedGroup = (base: string | undefined, view: ReviewView) => (base ? `${base}|${view.key}` : undefined);
+      const mainGroup = scopedGroup(groupOf(mainDef), mainView);
+      const subGroups = subDefs.map((d, i) => scopedGroup(groupOf(d), subViews[i]));
       const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
       const sharing = cachePlan.subs.filter((f) => f.diff || f.context).length;
       logInfo(
@@ -1059,6 +1138,7 @@ export async function run(): Promise<void> {
           .join(", ")}] on ${scopedFiles.length} file(s), strategy=${review.strategy}, ` +
           `main_mode=${synthesize ? "synthesize" : "parallel"}` +
           (sharing > 0 ? `, cache-sharing subagents=${sharing}` : "") +
+          (analyzerFindings.length > 0 ? `, analyzer findings=${analyzerFindings.length}` : "") +
           (priorReview ? `, incremental carry (${priorRender!.shown}/${priorRender!.total} prior findings)` : "")
       );
       // Thunks, not promises: runAgent must not start until the pool allows it
@@ -1068,6 +1148,7 @@ export async function run(): Promise<void> {
       const makeTask = (
         a: { name: string; provider: string; instructions: string },
         isMain: boolean,
+        view: ReviewView,
         subFlags: PromptCacheFlags = { diff: false, context: false }
       ): ((priorFindings?: string) => Promise<TaskResult>) | null => {
         let provider = config.providers[a.provider];
@@ -1165,14 +1246,14 @@ export async function run(): Promise<void> {
               providerName: a.provider,
               provider: p,
               instructions: a.instructions,
-              diff: diffBatches[i].diff,
+              diff: view.batches[i].diff,
               lang: config.defaults.lang ?? "en",
               keys,
               maxDiffChars: config.defaults.max_diff_chars ?? 80000,
               sessionId,
               // The synthesizer already gets the diff + findings; skipping the
               // cross-file context keeps that second full pass slimmer.
-              contextBlock: priorFindings !== undefined ? undefined : contextBlocks[i],
+              contextBlock: priorFindings !== undefined ? undefined : view.contexts[i],
               deadlineAt,
               priorFindings,
               // Validation duty sits with the subagents; the synthesizer
@@ -1199,17 +1280,17 @@ export async function run(): Promise<void> {
             synthesis: result.synthesis,
             legs: result.legs,
           });
-          if (diffBatches.length === 1) {
+          if (view.batches.length === 1) {
             return callBatch(0).then(toTask).catch(failedTask);
           }
           const parts: TaskResult[] = [];
-          for (let i = 0; i < diffBatches.length; i++) {
+          for (let i = 0; i < view.batches.length; i++) {
             if (i > 0 && Date.now() >= deadlineAt) {
               logWarning(
-                `Agent ${a.name}: run budget exhausted after batch ${i}/${diffBatches.length}; keeping earlier batches.`
+                `Agent ${a.name}: run budget exhausted after batch ${i}/${view.batches.length}; keeping earlier batches.`
               );
               diffCoverage.push(
-                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (run budget ran out)`
+                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${view.batches.length} batches (run budget ran out)`
               );
               break;
             }
@@ -1218,10 +1299,10 @@ export async function run(): Promise<void> {
             } catch (e) {
               if (parts.length === 0) return failedTask(e);
               logWarning(
-                `Agent ${a.name} failed on batch ${i + 1}/${diffBatches.length}: ${(e as Error).message}`
+                `Agent ${a.name} failed on batch ${i + 1}/${view.batches.length}: ${(e as Error).message}`
               );
               diffCoverage.push(
-                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (batch ${i + 1} failed)`
+                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${view.batches.length} batches (batch ${i + 1} failed)`
               );
               break;
             }
@@ -1232,14 +1313,14 @@ export async function run(): Promise<void> {
       };
       const subEntries: { thunk: (p?: string) => Promise<TaskResult>; warm?: string }[] = [];
       subDefs.forEach((a, i) => {
-        const thunk = makeTask(a, false, cachePlan.subs[i]);
+        const thunk = makeTask(a, false, subViews[i], cachePlan.subs[i]);
         if (!thunk) return;
         const f = cachePlan.subs[i];
         subEntries.push({ thunk, warm: f.diff || f.context ? subGroups[i] : undefined });
       });
       const subTasks = subEntries.map((e) => () => e.thunk());
       const subWarmGroups = subEntries.map((e) => e.warm);
-      const mainTask = makeTask(mainDef, true);
+      const mainTask = makeTask(mainDef, true, mainView);
       const mainWarmGroup =
         !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
       // Bounded fan-out (issue #51), with one warm-up call per same-model
@@ -1253,7 +1334,9 @@ export async function run(): Promise<void> {
         subWarmGroups,
         mainWarmGroup,
       });
-      let findings = merged;
+      // Deterministic analyzer findings are exact file:line evidence; merge
+      // them before dedupe/grounding so they render and vote like any finding.
+      let findings = mergeAnalyzerFindings(merged, analyzerFindings);
       if (synthesis) {
         logInfo(
           `Review ${review.id}: synthesizer kept ${findings.length} finding(s) from ${reported} reported, ` +
@@ -1552,6 +1635,9 @@ export async function run(): Promise<void> {
     const extras: string[] = [];
     if (injectionNote) {
       extras.push(`\n\n> ⚠️ ${injectionNote}.`);
+    }
+    if (routingNotes.length > 0) {
+      extras.push(`\n\n${routingNotes.join("\n>\n")}`);
     }
     if (diffCoverage.length > 0) {
       extras.push(

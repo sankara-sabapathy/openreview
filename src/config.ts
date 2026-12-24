@@ -100,6 +100,11 @@ export const AgentConfig = z.object({
   name: z.string().optional(),
   provider: z.string(),
   instructions: z.string(),
+  // M5 evidence scope: when set, this agent only runs on matching changed
+  // files and receives only that scoped diff/context. Empty/no matches = skip.
+  if_paths: z.array(z.string()).optional(),
+  // Extra explicit context files/globs for this agent (adds to review-level).
+  context_files: z.array(z.string()).optional(),
   // NOTE: no max_files (issue #57 removed the reserved-but-unused key).
 });
 export type AgentConfig = z.infer<typeof AgentConfig>;
@@ -533,6 +538,10 @@ export const ReviewConfig = z.object({
   include_full_files: z.boolean().optional(),
   // Per-review context budget override (defaults to defaults.max_context_chars).
   max_context_chars: z.number().int().nonnegative().optional(),
+  // M5 effort routing: auto triages risk from changed paths/diff size;
+  // frugal = main-only reviewer, standard = configured agents, deep = all
+  // agents + extended deterministic analyzer rules.
+  effort: z.enum(["auto", "frugal", "standard", "deep"]).optional(),
   // Noise controls (issue #21): profile preset + explicit overrides (win).
   profile: z.enum(["quiet", "balanced", "assertive"]).optional(),
   min_confidence: z.number().min(0).max(1).optional(),
@@ -591,6 +600,11 @@ export const OpenReviewConfig = z.object({
       // Hard ceiling per provider call (reviewer default 2000, synthesizer
       // 4000, extra_body.max_tokens can lower it but not exceed this).
       max_output_tokens: z.number().int().min(64).default(16000),
+      // Routing + deterministic analyzer layer (M5).
+      effort: z.enum(["auto", "frugal", "standard", "deep"]).default("auto"),
+      // Built-in deterministic secret/pattern scan; findings are exact
+      // file:line evidence and also merged into the review (no model call).
+      analyzers: z.boolean().default(true),
       // Max agents in flight per review. Unbounded fan-out rate-limits small
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),
