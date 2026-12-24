@@ -835,9 +835,8 @@ export async function run(): Promise<void> {
         );
         const n = plan.batches.length;
         diffBatches = plan.batches.map((batchFiles, i) =>
-          scopeDiff(batchFiles, useParsed, 0) +
-          `\n\n# OpenReview batch note: batch ${i + 1} of ${n}. ` +
-            `The PR's other changed files are reviewed in separate batches; judge only the files above.`
+          `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
+          scopeDiff(batchFiles, useParsed, 0)
         );
         if (diffBatches.length === 0) diffBatches = [scopedDiff];
         const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
@@ -1045,6 +1044,9 @@ export async function run(): Promise<void> {
               logWarning(
                 `Agent ${a.name}: run budget exhausted after batch ${i}/${diffBatches.length}; keeping earlier batches.`
               );
+              diffCoverage.push(
+                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (run budget ran out)`
+              );
               break;
             }
             try {
@@ -1053,6 +1055,9 @@ export async function run(): Promise<void> {
               if (parts.length === 0) return failedTask(e);
               logWarning(
                 `Agent ${a.name} failed on batch ${i + 1}/${diffBatches.length}: ${(e as Error).message}`
+              );
+              diffCoverage.push(
+                `\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (batch ${i + 1} failed)`
               );
               break;
             }

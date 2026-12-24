@@ -49157,9 +49157,8 @@ async function run() {
                 // Leaves room for the batch note so the agent's cut never lands in a patch.
                 const plan = planDiffBatches(scopedFiles, useParsed, maxDiffChars - 300, config.defaults.max_diff_batches ?? 3);
                 const n = plan.batches.length;
-                diffBatches = plan.batches.map((batchFiles, i) => scopeDiff(batchFiles, useParsed, 0) +
-                    `\n\n# OpenReview batch note: batch ${i + 1} of ${n}. ` +
-                    `The PR's other changed files are reviewed in separate batches; judge only the files above.`);
+                diffBatches = plan.batches.map((batchFiles, i) => `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
+                    scopeDiff(batchFiles, useParsed, 0));
                 if (diffBatches.length === 0)
                     diffBatches = [scopedDiff];
                 const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
@@ -49342,6 +49341,7 @@ async function run() {
                     for (let i = 0; i < diffBatches.length; i++) {
                         if (i > 0 && Date.now() >= deadlineAt) {
                             logWarning(`Agent ${a.name}: run budget exhausted after batch ${i}/${diffBatches.length}; keeping earlier batches.`);
+                            diffCoverage.push(`\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (run budget ran out)`);
                             break;
                         }
                         try {
@@ -49351,6 +49351,7 @@ async function run() {
                             if (parts.length === 0)
                                 return failedTask(e);
                             logWarning(`Agent ${a.name} failed on batch ${i + 1}/${diffBatches.length}: ${e.message}`);
+                            diffCoverage.push(`\`${review.id}\` agent \`${a.name}\` reviewed only ${parts.length} of ${diffBatches.length} batches (batch ${i + 1} failed)`);
                             break;
                         }
                     }
