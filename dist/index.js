@@ -46433,6 +46433,44 @@ async function runTextAgent(opts) {
     logInfo(`Agent ${opts.agentName}: answered in ${seconds.toFixed(1)}s`);
     return { text: raw.trim(), usage, seconds, attempts: attemptsMade, startedAt: started, endedAt: endedAt, outcome: "ok" };
 }
+/** /ask along the provider's fallback chain, so a retired model does not break every answer. */
+async function runTextAgentWithFallback(opts, run = runTextAgent) {
+    const chain = modelChain(opts.provider);
+    const legs = [];
+    for (let i = 0;; i++) {
+        const p = chain[i];
+        try {
+            const r = await run({ ...opts, provider: p });
+            legs.push({
+                model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
+                startedAt: r.startedAt, endedAt: r.endedAt,
+            });
+            return { ...r, model: p.model, legs };
+        }
+        catch (e) {
+            const failed = e instanceof AgentFailedError ? e : null;
+            const lastError = failed?.lastError || e.message;
+            const now = Date.now();
+            legs.push({
+                model: p.model,
+                usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
+                seconds: failed?.seconds ?? 0,
+                attempts: failed?.attempts ?? 1,
+                startedAt: failed?.startedAt ?? now,
+                endedAt: failed?.endedAt ?? now,
+                error: lastError.slice(0, 200),
+            });
+            const next = chain[i + 1];
+            const timeLeft = opts.deadlineAt === undefined || Date.now() < opts.deadlineAt;
+            if (!next || !timeLeft || !shouldFallBack(lastError)) {
+                if (chain.length === 1)
+                    throw e;
+                throw new ChainFailedError(`${e.message} (models tried: ${legs.map((l) => l.model).join(" → ")})`, legs, lastError);
+            }
+            logWarning(`Agent ${opts.agentName}: ${p.model} failed (${lastError.slice(0, 160)}); falling back to ${next.model}`);
+        }
+    }
+}
 // Parse the findings JSON out of a model response. A strict parse first, then
 // a balanced-brace scan for the first object that parses AND carries a
 // `findings` key (issue #54). The old fallback was a GREEDY `/\{[\s\S]*\}/`,
@@ -48725,7 +48763,7 @@ async function runAskFlow(opts) {
     let modelLine = "";
     let failNote = `model ${provider.model} returned nothing usable`;
     try {
-        const r = await runTextAgent({
+        const r = await runTextAgentWithFallback({
             agentName: "ask",
             providerName,
             provider,
@@ -48745,7 +48783,7 @@ async function runAskFlow(opts) {
         else if (r.outcome === "budget-exhausted") {
             failNote = "the run budget ran out before the model was called";
         }
-        modelLine = `${provider.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
+        modelLine = `${r.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
     }
     catch (e) {
         logWarning(`Ask: answering failed (${e instanceof Error ? e.message : String(e)}).`);

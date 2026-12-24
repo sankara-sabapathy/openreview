@@ -17,7 +17,7 @@ import {
   AgentFailedError,
   resolveDottedProvider,
   assertProviderRefs,
-  runTextAgent,
+  runTextAgentWithFallback,
   type Finding,
   type AgentOutcome,
 } from "./providers.js";
@@ -471,7 +471,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
   let modelLine = "";
   let failNote = `model ${provider.model} returned nothing usable`;
   try {
-    const r = await runTextAgent({
+    const r = await runTextAgentWithFallback({
       agentName: "ask",
       providerName,
       provider,
@@ -490,7 +490,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
     } else if (r.outcome === "budget-exhausted") {
       failNote = "the run budget ran out before the model was called";
     }
-    modelLine = `${provider.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
+    modelLine = `${r.model}${r.usage ? ` · ${formatTokens(r.usage.in)}/${formatTokens(r.usage.out)} in/out` : ""}`;
   } catch (e) {
     logWarning(`Ask: answering failed (${e instanceof Error ? e.message : String(e)}).`);
     answer = "";

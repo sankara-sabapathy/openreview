@@ -1158,6 +1158,52 @@ export async function runTextAgent(opts: {
   return { text: raw.trim(), usage, seconds, attempts: attemptsMade, startedAt: started, endedAt: endedAt, outcome: "ok" };
 }
 
+/** /ask along the provider's fallback chain, so a retired model does not break every answer. */
+export async function runTextAgentWithFallback(
+  opts: Parameters<typeof runTextAgent>[0],
+  run: typeof runTextAgent = runTextAgent
+): Promise<TextAgentResult & { model: string; legs: ModelLeg[] }> {
+  const chain = modelChain(opts.provider);
+  const legs: ModelLeg[] = [];
+  for (let i = 0; ; i++) {
+    const p = chain[i];
+    try {
+      const r = await run({ ...opts, provider: p });
+      legs.push({
+        model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
+        startedAt: r.startedAt, endedAt: r.endedAt,
+      });
+      return { ...r, model: p.model, legs };
+    } catch (e) {
+      const failed = e instanceof AgentFailedError ? e : null;
+      const lastError = failed?.lastError || (e as Error).message;
+      const now = Date.now();
+      legs.push({
+        model: p.model,
+        usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
+        seconds: failed?.seconds ?? 0,
+        attempts: failed?.attempts ?? 1,
+        startedAt: failed?.startedAt ?? now,
+        endedAt: failed?.endedAt ?? now,
+        error: lastError.slice(0, 200),
+      });
+      const next = chain[i + 1];
+      const timeLeft = opts.deadlineAt === undefined || Date.now() < opts.deadlineAt;
+      if (!next || !timeLeft || !shouldFallBack(lastError)) {
+        if (chain.length === 1) throw e;
+        throw new ChainFailedError(
+          `${(e as Error).message} (models tried: ${legs.map((l) => l.model).join(" → ")})`,
+          legs,
+          lastError
+        );
+      }
+      logWarning(
+        `Agent ${opts.agentName}: ${p.model} failed (${lastError.slice(0, 160)}); falling back to ${next.model}`
+      );
+    }
+  }
+}
+
 // Parse the findings JSON out of a model response. A strict parse first, then
 // a balanced-brace scan for the first object that parses AND carries a
 // `findings` key (issue #54). The old fallback was a GREEDY `/\{[\s\S]*\}/`,
