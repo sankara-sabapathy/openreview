@@ -68,14 +68,16 @@ providers:
     model: hy4-flash
     base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
-    extra_body: { max_tokens: 64000 } # Hy4.1 caps output at 65536, reasoning included
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # Hy4.1 caps output at 65536, reasoning included; high can spend all 64k thinking
     fallback_models:
-      - glm-5.3-flash
-      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1 } }
+      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
       # - beam-contributor # free; trains on prompts/completions; opt in only with permission
 ```
 
-Hy4.1 Flash accepts `extra_body: { reasoning_effort: "none" }` or `"high"`.
+Hy4.1 Flash accepts `reasoning_effort: "none"` or `"high"`. Use `"none"` for
+reviews: `"high"` can spend the entire 64k output budget thinking and return no
+JSON. The fallback steps above cap GLM and Kimi thinking with `"low"`.
 
 ## Free and contributor models
 

@@ -64,15 +64,17 @@ providers:
     # endpoint_path: /chat/completions # default per protocol (/chat/completions, /v1/messages)
     # json_mode: true # set false ONLY for providers that reject response_format
     # extra_body: { temperature: 0.1 } # extra JSON body fields merged into requests
-    # Hy4.1 Flash caps output at 65536 tokens, reasoning included.
-    extra_body: { max_tokens: 64000 }
+    # Hy4.1 Flash caps output at 65536 tokens, reasoning included. Its only
+    # effort settings are none/high; high can spend the whole 64k thinking and
+    # return no JSON, so reviews run with reasoning disabled.
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" }
     # Tried in order when hy4-flash is unavailable, out of quota or keeps
     # failing (issue #101). Same base_url + key; a step may be a bare model id
     # or { model, retries, timeout_s, json_mode, extra_body } (set keys win).
     # Auth errors (401/403) never fall back: the key is shared.
     fallback_models:
-      - glm-5.3-flash
-      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1 } }
+      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
       # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
     # retries: 2 # attempts after the first for empty/5xx/429/network (0-5)
     # timeout_s: 420 # per-attempt TOTAL cap in seconds (10-600); 90s idle + 60s/1KB trickle guards always on
@@ -82,11 +84,11 @@ providers:
     models:
       flash:
         model: hy4-flash
-        extra_body: { max_tokens: 32000 }
+        extra_body: { max_tokens: 32000, reasoning_effort: "none" }
         # An entry inherits the base chain unless it sets its own.
         fallback_models:
-          - glm-5.3-flash
-          - { model: kimi-k3.2-flash, extra_body: { max_tokens: 32000, temperature: 1 } }
+          - { model: glm-5.3-flash, extra_body: { max_tokens: 32000, reasoning_effort: "low" } }
+          - { model: kimi-k3.2-flash, extra_body: { max_tokens: 32000, temperature: 1, reasoning_effort: "low" } }
           # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
       # free:
       #   model: longcat-2.5-preview-free
