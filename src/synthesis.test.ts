@@ -271,6 +271,47 @@ describe("runReviewAgents", () => {
     assert.equal(out.reported, 1);
   });
 
+  it("warms one call per cache group before starting its siblings", async () => {
+    const events: string[] = [];
+    const task = (name: string, ms: number) => async (): Promise<R> => {
+      events.push(`${name}:start`);
+      await delay(ms);
+      events.push(`${name}:end`);
+      return { name, findings: [f({ agent: name, comment: name })] };
+    };
+    const out = await runReviewAgents<R>({
+      main: null,
+      subs: [task("a", 15), task("b", 1), task("c", 1)],
+      synthesize: true,
+      maxConcurrency: 3,
+      subWarmGroups: ["g", "g", "g"],
+    });
+    // a is the group warmer; b/c wait for it to finish (cache write), then run.
+    assert.ok(events.indexOf("a:end") < events.indexOf("b:start"), events.join(","));
+    assert.ok(events.indexOf("a:end") < events.indexOf("c:start"), events.join(","));
+    assert.deepEqual(out.results.map((r) => r.name), ["a", "b", "c"]);
+  });
+
+  it("does not make an ungrouped agent wait behind another group's warm-up", async () => {
+    const events: string[] = [];
+    const task = (name: string, ms: number) => async (): Promise<R> => {
+      events.push(`${name}:start`);
+      await delay(ms);
+      events.push(`${name}:end`);
+      return { name, findings: [] };
+    };
+    const out = await runReviewAgents<R>({
+      main: null,
+      subs: [task("a", 30), task("b", 1), task("c", 1)],
+      synthesize: false,
+      maxConcurrency: 3,
+      subWarmGroups: ["g", "g", undefined],
+    });
+    assert.ok(events.indexOf("c:start") < events.indexOf("a:end"), events.join(","));
+    assert.ok(events.indexOf("a:end") < events.indexOf("b:start"), events.join(","));
+    assert.deepEqual(out.results.map((r) => r.name), ["a", "b", "c"]);
+  });
+
   it("parallel: main gets no prior findings and runs alongside the subagents", async () => {
     let prior: string | undefined = "unset";
     let inFlight = 0;
@@ -351,10 +392,13 @@ describe("runAgent as synthesizer", () => {
       () => runAgent({ ...base, priorFindings: "<prior_findings>\nPRIOR-MARKER\n</prior_findings>" })
     );
     const system = body.messages.find((m: any) => m.role === "system").content;
-    const user = body.messages.find((m: any) => m.role === "user").content;
-    assert.match(system, /synthesizing a multi-agent review/);
-    assert.match(user, /PRIOR-MARKER/);
-    assert.match(user, /"walkthrough"/);
+    // Shared evidence is separate user blocks; role/schema/findings live in the
+    // final tail block after the cacheable prefix.
+    const users = body.messages.filter((m: any) => m.role === "user").map((m: any) => m.content).join("\n");
+    assert.match(system, /UNTRUSTED DATA/);
+    assert.match(users, /synthesizing a multi-agent review/);
+    assert.match(users, /PRIOR-MARKER/);
+    assert.match(users, /"walkthrough"/);
     assert.equal(r.findings.length, 1);
     assert.equal(r.synthesis.summary, "Adds a cache.");
     assert.deepEqual(r.synthesis.walkthrough, [{ file: "a.ts", change: "new cache" }]);

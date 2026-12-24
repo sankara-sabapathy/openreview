@@ -24,6 +24,7 @@ import {
   parseOpenAIUsage,
   addUsage,
   uncachedInput,
+  cacheGroupKey,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { hasNestedQuantifier } from "./config.js";
@@ -425,6 +426,128 @@ describe("opencode-base-url input", () => {
   it("never overrides an explicit base_url, and falls back to Go when empty", () => {
     assert.equal(resolveProvider(cfg.providers.pinned, keys, {}, "s").baseUrl, "https://x/v1");
     assert.equal(resolveProvider(cfg.providers.oc, { ...keys, opencodeBaseUrl: "" }, {}, "s").baseUrl, "https://opencode.ai/zen/go/v1");
+  });
+});
+
+describe("prompt-cache layout (M3)", () => {
+  const cfg = parseConfig({
+    version: 1,
+    providers: {
+      oai: { model: "m", kind: "openai", base_url: "http://127.0.0.1:1/v1", retries: 0 },
+      ant: { model: "claude-x", kind: "anthropic", base_url: "http://127.0.0.1:1/v1", retries: 0 },
+    },
+    reviews: [{ id: "r", main: { provider: "oai", instructions: "i" } }],
+  });
+  const keys = { anthropicApiKey: "ak", openaiApiKey: "ok", opencodeApiKey: "", opencodeBaseUrl: "", githubToken: "" };
+  const base = {
+    agentName: "a",
+    providerName: "oai",
+    provider: cfg.providers.oai,
+    diff: "DIFF-MARKER",
+    contextBlock: "<context>CTX-MARKER</context>",
+    lang: "en",
+    keys,
+    maxDiffChars: 1000,
+    sessionId: "s",
+  };
+  const withFetch = async <T>(impl: (url: any, init: any) => Promise<Response>, fn: () => Promise<T>): Promise<T> => {
+    const real = globalThis.fetch;
+    globalThis.fetch = impl as any;
+    try {
+      return await fn();
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+  const okChat = () => new Response(JSON.stringify({ choices: [{ message: { content: '{"findings":[]}' } }], usage: {} }));
+
+  it("keeps system + diff + context byte-identical and puts differing role instructions in the tail", async () => {
+    const sent: any[] = [];
+    await withFetch(async (_u, init) => {
+      sent.push(JSON.parse(init.body));
+      return okChat();
+    }, async () => {
+      await runAgent({ ...base, instructions: "ROLE-ALPHA", cacheDiff: true, cacheContext: true });
+      await runAgent({ ...base, instructions: "ROLE-BETA", cacheDiff: true, cacheContext: true });
+    });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].messages[0].role, "system");
+    assert.equal(sent[0].messages[0].content, sent[1].messages[0].content, "system prefix must be shared");
+    assert.equal(sent[0].messages[1].role, "user");
+    assert.match(sent[0].messages[1].content, /DIFF-MARKER/);
+    assert.equal(sent[0].messages[1].content, sent[1].messages[1].content, "diff block must be shared");
+    assert.match(sent[0].messages[2].content, /CTX-MARKER/);
+    assert.equal(sent[0].messages[2].content, sent[1].messages[2].content, "context block must be shared");
+    assert.match(sent[0].messages[3].content, /ROLE-ALPHA/);
+    assert.match(sent[1].messages[3].content, /ROLE-BETA/);
+    assert.notEqual(sent[0].messages[3].content, sent[1].messages[3].content);
+  });
+
+  it("Anthropic marks only requested shared blocks and reads cache usage back", async () => {
+    const sent: any[] = [];
+    let r: any;
+    await withFetch(async (_u, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: '{"findings":[]}' }],
+          usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 900, cache_creation_input_tokens: 100 },
+        })
+      );
+    }, async () => {
+      r = await runAgent({ ...base, providerName: "ant", provider: cfg.providers.ant, instructions: "R", cacheDiff: true, cacheContext: true });
+    });
+    const blocks = sent[0].messages[0].content;
+    assert.equal(blocks.length, 3);
+    assert.deepEqual(blocks[0].cache_control, { type: "ephemeral" });
+    assert.deepEqual(blocks[1].cache_control, { type: "ephemeral" });
+    assert.equal(blocks[2].cache_control, undefined);
+    assert.match(blocks[2].text, /^Reviewer role/);
+    assert.deepEqual(r.usage, { in: 1010, out: 2, cacheRead: 900, cacheWrite: 100 });
+  });
+
+  it("does not send cache_control for a lone call (no write premium)", async () => {
+    const sent: any[] = [];
+    await withFetch(async (_u, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ content: [{ type: "text", text: '{"findings":[]}' }], usage: { input_tokens: 10, output_tokens: 2 } }));
+    }, async () => {
+      await runAgent({ ...base, providerName: "ant", provider: cfg.providers.ant, instructions: "R" });
+    });
+    for (const b of sent[0].messages[0].content) assert.equal(b.cache_control, undefined);
+  });
+
+  it("retries once without markers when a gateway rejects cache_control", async () => {
+    const bodies: any[] = [];
+    let n = 0;
+    const r = await withFetch(async (_u, init) => {
+      bodies.push(JSON.parse(init.body));
+      n++;
+      if (n === 1) return new Response("cache_control is not supported by this gateway", { status: 400 });
+      return new Response(JSON.stringify({ content: [{ type: "text", text: '{"findings":[]}' }], usage: { input_tokens: 5, output_tokens: 1 } }));
+    }, () => runAgent({ ...base, providerName: "ant", provider: cfg.providers.ant, instructions: "R", cacheDiff: true, cacheContext: true }));
+    assert.equal(n, 2);
+    assert.equal(r.attempts, 1, "marker fallback is internal, not a retry attempt");
+    assert.ok(bodies[0].messages[0].content.some((b: any) => b.cache_control));
+    assert.ok(bodies[1].messages[0].content.every((b: any) => !b.cache_control));
+    assert.equal(r.outcome, "no-findings");
+  });
+
+  it("cacheGroupKey matches only identical endpoint/model/key", () => {
+    const p = cfg.providers.oai;
+    const g = cacheGroupKey(p, keys, {} as any, "s");
+    assert.equal(g, cacheGroupKey({ ...p }, keys, {} as any, "other-session"));
+    assert.notEqual(g, cacheGroupKey({ ...p, model: "other" }, keys, {} as any, "s"));
+    assert.notEqual(g, cacheGroupKey({ ...p, base_url: "http://other/v1" }, keys, {} as any, "s"));
+    // max_tokens differences (main/sub budgets) still share; reasoning changes do not.
+    assert.equal(
+      cacheGroupKey({ ...p, extra_body: { max_tokens: 64000, reasoning_effort: "none" } }, keys, {} as any, "s"),
+      cacheGroupKey({ ...p, extra_body: { max_tokens: 32000, reasoning_effort: "none" } }, keys, {} as any, "s")
+    );
+    assert.notEqual(
+      cacheGroupKey({ ...p, extra_body: { reasoning_effort: "none" } }, keys, {} as any, "s"),
+      cacheGroupKey({ ...p, extra_body: { reasoning_effort: "low" } }, keys, {} as any, "s")
+    );
   });
 });
 
