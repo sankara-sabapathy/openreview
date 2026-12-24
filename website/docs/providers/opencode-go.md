@@ -18,7 +18,7 @@ providers:
     key_from: secrets.OPENCODE_API_KEY
     extra_body: { max_tokens: 64000, reasoning_effort: "none" } # see Recommended config
     fallback_models:
-      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: muse-ember-1.1, extra_body: { max_tokens: 64000 } }
       - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
 reviews:
   - id: general-quality
@@ -41,7 +41,8 @@ Go API asks clients to do for routing/prompt-caching. Only `chat/completions`-li
 | Model ID | Included monthly usage (Go) |
 |---|---|
 | `hy4-flash` | $100 — Hy4.1 Flash, cheapest paid chat model; this repo uses it for both agents (see below) |
-| `glm-5.3-flash` | $60 — fallback reviewer |
+| `muse-ember-1.1` | $60 — Meta's Muse Ember 1.1; fallback reviewer. $0.07 in / $0.35 out per 1M, requests retained 30 days, no training, limited regions |
+| `glm-5.3-flash` | $60 — no longer a fallback here, to keep costs down |
 | `kimi-k3.2-flash` | $15 — 1M output tokens; fallback reviewer, needs `temperature: 1` |
 | `glm-5.3` | $200 — flagship GLM, higher per-token price |
 | `kimi-k3.1-pro`, `kimi-k3` | $60 / $15 — 1M output tokens, higher per-token price |
@@ -62,8 +63,10 @@ same run instead of failing.
 
 Hy4.1 Flash (`hy4-flash`) costs $0.07 in / $0.281 out per 1M tokens, supports
 structured output, and gives $100 included monthly usage. It is the current default
-here, with paid fallbacks only. Free contributor models train on prompts, so keep
-them commented out unless your workspace has opted in:
+here, with paid fallbacks only: `muse-ember-1.1` then `kimi-k3.2-flash`. GLM 5.3
+Flash is no longer a fallback here, to keep costs down. Free
+contributor models train on prompts, so keep them commented out unless your
+workspace has opted in:
 
 ```yaml
 providers:
@@ -74,14 +77,15 @@ providers:
     key_from: secrets.OPENCODE_API_KEY
     extra_body: { max_tokens: 64000, reasoning_effort: "none" } # Hy4.1 caps output at 65536, reasoning included; 64000 leaves a safety margin, and high can spend all 64k thinking
     fallback_models:
-      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: muse-ember-1.1, extra_body: { max_tokens: 64000 } }
       - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
       # - beam-contributor # free; trains on prompts/completions; opt in only with permission
 ```
 
 Hy4.1 Flash accepts `reasoning_effort: "none"` or `"high"`. Use `"none"` for
 reviews: `"high"` can spend the entire 64k output budget thinking and return no
-JSON. The fallback steps above cap GLM and Kimi thinking with `"low"`.
+JSON. The fallback steps above use no `reasoning_effort` for Muse and cap Kimi
+thinking with `"low"`.
 
 ## Free and contributor models
 
@@ -118,6 +122,9 @@ the dogfood config now uses Hy4.1 Flash for both agents:
 | `deepseek-v4.1-flash` + `glm-5.3-flash` | 7 of 14 |
 | `deepseek-v4.1-flash` for both | 6 of 14 |
 | `glm-5.3-flash` for both | 5 of 14 |
+
+On 2026-12-24, over five past pull requests of a clinic app (6 known bugs),
+`muse-ember-1.1` found 4 and partly found 1, in one run, judged by hand.
 
 One run each is a small sample, so read a difference of one bug as noise.
 `glm-5.3` could not finish most cases within 32000 output tokens. DeepSeek also
