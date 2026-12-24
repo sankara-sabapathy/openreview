@@ -33,6 +33,9 @@ defaults:
   max_tokens_per_run: 1000000
   max_tokens_per_agent: 250000
   max_output_tokens: 64000 # self-review fallback reasoning needs the larger ceiling (64k model cap)
+  # M5 routing + deterministic analyzers (defaults shown).
+  effort: auto # auto (risk triage) | frugal (main only) | standard | deep (all agents + extended rules)
+  analyzers: true # built-in secret/pattern scan; findings merge into the review without a model call
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4
@@ -144,6 +147,7 @@ reviews:
     # profile: balanced
     # min_confidence: 0.6
     # max_findings: 10
+    # effort: auto # per-review override: auto | frugal | standard | deep
     # suppress: ["decided-pattern"] # rebutted items that must not resurrect (regex, file + comment)
     # Incremental re-review (issue #18): on synchronize, review head-vs-last-reviewed-SHA
     # and carry prior findings for fix validation instead of re-reviewing base..head.
@@ -168,10 +172,15 @@ reviews:
       # name: defaults to "<review-id>:main"
       provider: opencode
       instructions: "Synthesize findings. Strict on bugs, lenient on style."
+      # context_files: ["src/config.ts"] # extra explicit context for main only
     subagents:
       - name: correctness
         provider: opencode.flash
         instructions: "Bugs, races, missing tests."
+        # Specialist evidence scope: only matching changed files are sent to this
+        # agent; zero matches skips the call entirely.
+        # if_paths: ["src/**", "tests/**"]
+        # context_files: ["src/config.ts"] # extra explicit context for this agent
     verdict:
       mode: comment # comment | approve | request_changes
       min_severity: medium # suggestion | medium | high

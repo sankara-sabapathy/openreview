@@ -58,6 +58,9 @@ export type ContextInput = {
   /** New-file hunk line ranges per changed file (inclusive, 1-based), used by
    * auto mode to keep only enclosing functions/blocks around the change. */
   changedRanges?: ReadonlyMap<string, ReadonlyArray<readonly [number, number]>>;
+  /** Deterministic analyzer evidence (exact file:line findings), budgeted like
+   * any other context part. */
+  extraEvidence?: string;
   maxContextChars: number;
   ignore: string[];
 };
@@ -573,6 +576,7 @@ export function buildContextBlock(input: ContextInput, repoIndex?: RepoIndex): {
     return true;
   };
   const pushed = new Set<string>(); // files actually in the prompt (differs from read set)
+  if (input.extraEvidence) push(input.extraEvidence);
 
   const auto = mode === "auto";
   const full = mode === "full" || (mode === undefined && input.includeFullFiles);
