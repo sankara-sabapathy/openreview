@@ -572,6 +572,8 @@ export const OpenReviewConfig = z.object({
       lang: z.string().default("en"),
       ignore: z.array(z.string()).default([]),
       max_diff_chars: z.number().int().positive().default(80000),
+      // Each extra batch is one more model call per agent.
+      max_diff_batches: z.number().int().min(1).max(20).default(3),
       // Wall-clock budget for the whole run (issue #51). Once exhausted, no new
       // agent call starts and remaining agents report `budget-exhausted`.
       // Worst case was reviews x agents x (1+retries) x timeout_s (~42 min).

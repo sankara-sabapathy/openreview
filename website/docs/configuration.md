@@ -16,6 +16,7 @@ defaults:
   lang: en
   ignore: ["**.lock", "dist/**"] # path globs skipped everywhere
   max_diff_chars: 80000          # diff truncation budget per agent
+  max_diff_batches: 3            # batches of max_diff_chars per agent on big PRs; more = more coverage and tokens
   # Diff fetch: all PR files are paginated (up to 300 reviewed; the sticky
   # names any files skipped as binary/unrenderable or over the cap).
   max_runtime_s: 1200           # wall-clock budget for the whole run (default 1200)
@@ -64,6 +65,16 @@ reviews:
       post_inline: true
       deduplicate: true # merge near-duplicate findings (same file+line, ~same comment) into one row attributed to every reporting agent; model fields are validated (confidence clamped to 0-1, numeric strings coerced) and findings on files outside if_paths are dropped with a log line
       # consensus_escalation: true # escalate 2+-agent-confirmed findings one severity (opt-in; default false)
+
+## Diff batching
+
+When a review's scoped diff is longer than `defaults.max_diff_chars`, its files
+are ranked (source first, docs next, lockfiles/build output last) and packed
+into batches that each fit the budget. Each agent reviews up to
+`defaults.max_diff_batches` batches (default 3), one sequential model call per
+batch. More batches means more coverage, at the cost of more tokens and
+wall-clock time; the sticky comment names any files still left out or cut
+inside when a single file is oversized.
 
 ## File context (beyond the diff)
 

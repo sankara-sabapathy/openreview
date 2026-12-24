@@ -220,6 +220,98 @@ export function scopeDiff(files: string[], parsed: DiffFile[], totalInScope: num
 }
 
 /**
+ * Review priority for one changed path: 0 = source and everything else,
+ * 1 = docs, 2 = low-value lockfiles/build output/vendored files.
+ */
+export function diffFilePriority(file: string): 0 | 1 | 2 {
+  const base = (file.split("/").pop() ?? file).toLowerCase();
+  const under = (dir: string) => file.startsWith(`${dir}/`) || file.includes(`/${dir}/`);
+  if (
+    base === "package-lock.json" ||
+    base === "npm-shrinkwrap.json" ||
+    base === "yarn.lock" ||
+    base === "pnpm-lock.yaml" ||
+    base === "go.sum" ||
+    base.endsWith(".lock") ||
+    /\.min\.(?:js|css)$/.test(base) ||
+    base.endsWith(".map") ||
+    base.endsWith(".snap") ||
+    ["dist", "build", "vendor", "node_modules"].some(under)
+  ) {
+    return 2;
+  }
+  if (/\.(?:md|mdx|rst|txt)$/.test(base) || ["docs", "website"].some(under)) return 1;
+  return 0;
+}
+
+/**
+ * Split a scoped diff's files into batches that each fit `maxChars` (each
+ * file costs its `--- a/... +++ b/... patch` text plus a 2-char separator).
+ * Files are ranked source/all (0), docs (1), then low-value files like
+ * lockfiles and build output (2), stable within each group, and packed
+ * first-fit in ranked order. Files past `maxBatches` go to `leftOut`, which
+ * the sticky comment names; an oversized file that gets its own batch is
+ * also listed in `oversized` because the agent will cut inside it. When
+ * everything fits in one batch, files keep their original `files` order so
+ * small PRs send exactly the same diff as before.
+ */
+export function planDiffBatches(
+  files: string[],
+  parsed: DiffFile[],
+  maxChars: number,
+  maxBatches: number
+): { batches: string[][]; leftOut: string[]; oversized: string[] } {
+  const byFile = new Map(parsed.map((p) => [p.file, p]));
+  const entries = files
+    .filter((file) => byFile.has(file))
+    .map((file) => {
+      const p = byFile.get(file)!;
+      return { file, size: `--- a/${file}\n+++ b/${file}\n${p.patch}`.length + 2 };
+    });
+  if (entries.length === 0) return { batches: [], leftOut: [], oversized: [] };
+  const total = entries.reduce((sum, e) => sum + e.size, 0);
+  if (maxBatches >= 1 && total <= maxChars) {
+    return { batches: [entries.map((e) => e.file)], leftOut: [], oversized: [] };
+  }
+  const ranked = [...entries].sort(
+    (a, b) => diffFilePriority(a.file) - diffFilePriority(b.file)
+  );
+  const batches: string[][] = [];
+  const used: number[] = [];
+  const leftOut: string[] = [];
+  const oversized: string[] = [];
+  for (const e of ranked) {
+    if (e.size > maxChars) {
+      if (batches.length < maxBatches) {
+        batches.push([e.file]);
+        used.push(e.size);
+        oversized.push(e.file);
+      } else {
+        leftOut.push(e.file);
+      }
+      continue;
+    }
+    let placed = false;
+    for (let i = 0; i < batches.length; i++) {
+      if (used[i] + e.size <= maxChars) {
+        batches[i].push(e.file);
+        used[i] += e.size;
+        placed = true;
+        break;
+      }
+    }
+    if (placed) continue;
+    if (batches.length < maxBatches) {
+      batches.push([e.file]);
+      used.push(e.size);
+    } else {
+      leftOut.push(e.file);
+    }
+  }
+  return { batches, leftOut, oversized };
+}
+
+/**
  * Commentable line ranges of a unified patch, in new-file coordinates
  * (issue #53). GitHub only accepts inline comments on lines that are part of
  * the diff, so a model-invented line number must be checked against these —

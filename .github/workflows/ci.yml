@@ -21,13 +21,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
-          cache-dependency-path: package.json
-      - run: npm ci || npm install
+          cache-dependency-path: package-lock.json
+      - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+      - name: Test (fail if too few tests ran)
+        shell: bash
+        env:
+          # Raise MIN_TESTS when tests are added. It guards against a test glob
+          # that silently matches nothing.
+          MIN_TESTS: 370
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test-output.txt
+          count=$(grep -m1 -E '^(ℹ|#) tests ' test-output.txt | awk '{print $3}')
+          if [ -z "$count" ] || [ "$count" -lt "$MIN_TESTS" ]; then
+            echo "::error::only ${count:-0} tests ran, expected at least $MIN_TESTS"
+            exit 1
+          fi
       - run: npm run package
       - name: Check dist/ has no stray chunks (ncc must emit a single index.js)
         run: |

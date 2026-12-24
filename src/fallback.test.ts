@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   runAgent,
   runAgentWithFallback,
+  runTextAgent,
+  runTextAgentWithFallback,
   modelChain,
   shouldFallBack,
   isModelLevelError,
@@ -13,6 +15,7 @@ import {
   AgentFailedError,
   ChainFailedError,
   type AgentResult,
+  type TextAgentResult,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { describeFallback, summarizeUsage } from "./main.js";
@@ -254,6 +257,78 @@ describe("runAgentWithFallback (issue #101)", () => {
     }) as typeof runAgent;
     await runAgentWithFallback(base, fake).catch(() => null);
     assert.deepEqual(flags, [true, true, false]);
+  });
+});
+
+describe("runTextAgentWithFallback", () => {
+  const textBase = {
+    agentName: "ask",
+    providerName: "oc",
+    provider: cfg.providers.oc,
+    system: "s",
+    user: "u",
+    keys,
+    sessionId: "s",
+  };
+  const answer = (text: string): TextAgentResult => ({
+    text,
+    usage: { in: 10, out: 5 },
+    seconds: 1,
+    attempts: 1,
+    startedAt: 0,
+    endedAt: 1000,
+    outcome: "ok",
+  });
+
+  it("rethrows the original error when the provider has one model", async () => {
+    const err = new AgentFailedError("boom", 1, null, 0, 0, 0, "model not found");
+    const fake = (async () => {
+      throw err;
+    }) as typeof runTextAgent;
+    const got = await runTextAgentWithFallback({ ...textBase, provider: cfg.providers.plain }, fake).then(
+      () => null,
+      (e) => e
+    );
+    assert.equal(got, err);
+  });
+
+  it("falls back on a model-level error and returns the next model's text", async () => {
+    const calls: string[] = [];
+    const fake = (async (o: Parameters<typeof runTextAgent>[0]) => {
+      calls.push(o.provider.model);
+      if (o.provider.model === "first-free")
+        throw new AgentFailedError("x", 1, null, 0, 0, 0, "model not found");
+      return answer("from second");
+    }) as typeof runTextAgent;
+    const r = await runTextAgentWithFallback(textBase, fake);
+    assert.deepEqual(calls, ["first-free", "second"]);
+    assert.equal(r.text, "from second");
+    assert.equal(r.model, "second");
+    assert.equal(r.legs.length, 2);
+  });
+
+  it("does not fall back on an auth error", async () => {
+    const calls: string[] = [];
+    const fake = (async (o: Parameters<typeof runTextAgent>[0]) => {
+      calls.push(o.provider.model);
+      throw new AgentFailedError("x", 1, null, 0, 0, 0, "401 unauthorized");
+    }) as typeof runTextAgent;
+    const err = await runTextAgentWithFallback(textBase, fake).then(() => null, (e) => e);
+    assert.deepEqual(calls, ["first-free"]);
+    assert.ok(err instanceof ChainFailedError);
+  });
+
+  it("returns a skipped-no-key result without trying the next model", async () => {
+    const calls: string[] = [];
+    const fake = (async (o: Parameters<typeof runTextAgent>[0]) => {
+      calls.push(o.provider.model);
+      return { ...answer(""), text: "", usage: null, attempts: 0, seconds: 0, startedAt: 0, endedAt: 0, outcome: "skipped-no-key" } as TextAgentResult;
+    }) as typeof runTextAgent;
+    const r = await runTextAgentWithFallback(textBase, fake);
+    assert.deepEqual(calls, ["first-free"]);
+    assert.equal(r.outcome, "skipped-no-key");
+    assert.equal(r.model, "first-free");
+    assert.equal(r.legs.length, 1);
   });
 });
 
