@@ -145,8 +145,9 @@ every agent. OpenReview's parser tolerates prose *around* JSON, not prose
 > content with `finish_reason=length` (0/5 parseable across both prompt styles;
 > raising the cap to 8000 does not help — thinking expands to fill it, 0/2).
 > With `extra_body: { reasoning_effort: "low" }` the same diff parses 2/2 with
-> real findings. This repo sets that on its own provider; do the same for any
-> reasoning reviewer on a busy repo.
+> real findings. Try that first for a slow reasoning reviewer. (This repo's own
+> DeepSeek V4.1 Flash reviewer was tested without it and instead gets a large
+> `max_tokens`.)
 > The output cap is 2000 tokens per agent, or 4000 for a synthesizing `main`
 > (it also writes the summary and walkthrough); `extra_body: { max_tokens: N }`
 > overrides both. `deepseek-v4-flash` with `reasoning_effort: "low"` writes its

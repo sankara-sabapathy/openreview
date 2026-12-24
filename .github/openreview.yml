@@ -85,7 +85,7 @@ providers:
         extra_body: { max_tokens: 32000 }
         # An entry inherits the base chain unless it sets its own.
         fallback_models:
-          - deepseek-v4.1-flash
+          - { model: deepseek-v4.1-flash, extra_body: { max_tokens: 64000 } }
       # free:
       #   model: longcat-2.5-preview-free
       #   json_mode: false
