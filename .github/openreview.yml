@@ -40,21 +40,20 @@ defaults:
 
 providers:
   # --- Active: OpenCode Go subscription ---
-  # This repo reviews itself with two models on the paid Go plan:
-  # `deepseek-v4.1-flash` synthesizes, `glm-5.3-flash` is the second reviewer.
-  # Picked on 2026-12-24 from one run over 12 past pull requests with 14 bugs
-  # that were later confirmed and fixed: together they found 7, DeepSeek alone 6,
-  # GLM Flash alone 5. glm-5.3 ran out of output budget on most cases.
-  # The free `cat-jam-free` model was dropped from Go in December 2026
-  # (400 "Model cat-jam-free isn't included in OpenCode Go").
+  # This repo reviews itself with Hy4.1 Flash (`hy4-flash`) for both agents:
+  # the cheapest chat model on Go ($0.07 in / $0.281 out per 1M, $100 included
+  # monthly usage, 1M context, 64k output including reasoning, ZDR). Fallbacks
+  # run only when Hy4.1 Flash is unavailable, out of quota or keeps failing.
+  # Free contributor models (`beam-contributor`, `iceman-contributor-free`)
+  # train on prompts/completions and are not enabled here.
   # See website/docs/providers/opencode-go.md for model details.
   opencode:
     # kind: is a deprecated shorthand (anthropic|openai|opencode|openai-compatible).
     # Prefer protocol below; both are shown here for reference.
     kind: opencode
     protocol: openai-chat # openai-chat | anthropic-messages
-    model: deepseek-v4.1-flash
-    base_url: https://opencode.ai/zen/go/v1
+    model: hy4-flash
+    base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY # any $NAME: "secrets.FOO" | "env.FOO"
     # json_mode stays TRUE (the default). Turning it off removes
     # `response_format: {type: json_object}`, and a model that ignores the
@@ -65,15 +64,18 @@ providers:
     # endpoint_path: /chat/completions # default per protocol (/chat/completions, /v1/messages)
     # json_mode: true # set false ONLY for providers that reject response_format
     # extra_body: { temperature: 0.1 } # extra JSON body fields merged into requests
-    # DeepSeek reasons at length: at 32000 it cut off one large diff mid-answer.
-    extra_body: { max_tokens: 64000 }
-    # Tried in order when deepseek-v4.1-flash is unavailable, out of quota or keeps
+    # Hy4.1 Flash caps output at 65536 tokens, reasoning included. Its only
+    # effort settings are none/high; high can spend the whole 64k thinking and
+    # return no JSON, so reviews run with reasoning disabled.
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" }
+    # Tried in order when hy4-flash is unavailable, out of quota or keeps
     # failing (issue #101). Same base_url + key; a step may be a bare model id
     # or { model, retries, timeout_s, json_mode, extra_body } (set keys win).
     # Auth errors (401/403) never fall back: the key is shared.
     fallback_models:
-      - glm-5.3-flash
-      # - { model: kimi-k3, extra_body: { reasoning_effort: "low" } }
+      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
+      # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
     # retries: 2 # attempts after the first for empty/5xx/429/network (0-5)
     # timeout_s: 420 # per-attempt TOTAL cap in seconds (10-600); 90s idle + 60s/1KB trickle guards always on
     # Named per-model overrides sharing this entry's transport + credential
@@ -81,11 +83,15 @@ providers:
     # only set keys win, so `{ model: ... }` alone keeps base retries/timeout.
     models:
       flash:
-        model: glm-5.3-flash
-        extra_body: { max_tokens: 32000 }
+        model: hy4-flash
+        # Models shallow-replace extra_body, so repeat reasoning_effort here.
+        # Half the synthesizer budget: the correctness subagent returns only findings JSON.
+        extra_body: { max_tokens: 32000, reasoning_effort: "none" }
         # An entry inherits the base chain unless it sets its own.
         fallback_models:
-          - { model: deepseek-v4.1-flash, extra_body: { max_tokens: 64000 } }
+          - { model: glm-5.3-flash, extra_body: { max_tokens: 32000, reasoning_effort: "low" } }
+          - { model: kimi-k3.2-flash, extra_body: { max_tokens: 32000, temperature: 1, reasoning_effort: "low" } }
+          # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
       # free:
       #   model: longcat-2.5-preview-free
       #   json_mode: false

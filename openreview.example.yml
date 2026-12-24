@@ -33,12 +33,13 @@ providers:
     kind: opencode
     model: big-pickle
     key_from: secrets.OPENCODE_API_KEY
-    base_url: https://opencode.ai/zen/v1 # Go subscription: https://opencode.ai/zen/go/v1
-                                     # Go FREE models change often: cat-jam-free
-                                     # (review-capable; use this), space-bunny-free
-                                     # (unavailable since 2026-10-13), longcat-2.5-preview-free
-                                     # (returns prose instead of JSON on real diffs — avoid)
-                                     # other Go models: glm-5.3-flash, kimi-k2.7-code, ...
+    base_url: https://opencode.ai/zen/v1 # generic OpenCode Zen; for Go use
+                                     # https://opencode.ai/inference/go/openai/v1 with a Go id.
+                                     # Current Go ids: hy4-flash (Hy4.1 Flash, cheapest paid
+                                     # reviewer), glm-5.3-flash, kimi-k3.2-flash (needs
+                                     # temperature: 1). Free but trains on prompts:
+                                     # beam-contributor, iceman-contributor-free (limited time).
+                                     # See website/docs/providers/opencode-go.md.
     # retries: 2 # retry budget for empty/5xx/429/network (0-5, default 2)
     # timeout_s: 420 # per-attempt TOTAL cap, seconds (default 420); 90s idle + 60s/1KB trickle guards always on
     # Models tried in order when this one is unavailable, unknown, out of quota,
@@ -47,13 +48,13 @@ providers:
     # Auth errors never fall back. The run's max_runtime_s covers the whole chain.
     # fallback_models:
     #   - glm-5.3-flash
-    #   - { model: deepseek-v4.1-flash, extra_body: { reasoning_effort: "low" } }
+    #   - { model: kimi-k3.2-flash, extra_body: { temperature: 1 } }
     # Named per-model overrides sharing this entry's transport + credential
     # (agents use `provider: opencode.flash`). Each entry merges over the base;
     # only set keys win, so `{ model: ... }` alone keeps base retries/timeout.
     # models:
     #   flash:
-    #     model: deepseek-v4-flash
+    #     model: hy4-flash
     #   free:
     #     model: longcat-2.5-preview-free
     #     json_mode: false

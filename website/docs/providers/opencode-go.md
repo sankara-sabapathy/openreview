@@ -13,9 +13,13 @@ API key → repo secret `OPENCODE_API_KEY`.
 providers:
   go:
     protocol: openai-chat
-    model: glm-5.3-flash # see table
-    base_url: https://opencode.ai/zen/go/v1
+    model: hy4-flash # see table
+    base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # see Recommended config
+    fallback_models:
+      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
 reviews:
   - id: general-quality
     main:
@@ -26,53 +30,69 @@ reviews:
     verdict: { mode: comment, min_severity: medium }
 ```
 
-OpenReview calls `POST https://opencode.ai/zen/go/v1/chat/completions` and sends
-`User-Agent: OpenReview/*` plus a stable per-run `x-opencode-session` header, as Go
-requires for routing/prompt-caching. Only `chat/completions`-listed models work
+OpenReview calls `POST https://opencode.ai/inference/go/openai/v1/chat/completions`
+(the older `https://opencode.ai/zen/go/v1` alias serves the same models) and sends
+`User-Agent: OpenReview/*` plus a stable per-run `x-opencode-session` header as the
+Go API asks clients to do for routing/prompt-caching. Only `chat/completions`-listed models work
 (GPT/Grok/Anthropic-protocol rows in the Go table use other endpoints).
 
-## Go models on `chat/completions` (checked 2026-10-02, `GET /zen/go/v1/models`)
+## Go models on `chat/completions` (checked 2026-12-24, `GET /inference/go/openai/v1/models`)
 
-| Model ID | Monthly included usage |
+| Model ID | Included monthly usage (Go) |
 |---|---|
-| `cat-jam-free`, `space-bunny-free`, `longcat-2.5-preview-free` | **Free / unlimited (limited time)**. `cat-jam-free` was dropped from Go in December 2026 (400 "isn't included in OpenCode Go"); `space-bunny-free` has answered "Model is unavailable" since 2026-10-13; `longcat-2.5-preview-free` is not review-capable. See below |
-| `glm-5.3-flash` | $60 — fast, cheap second reviewer; this repo pairs it with `deepseek-v4.1-flash` (see below) |
-| `kimi-k2.7-code` | $60 — coding specialist, good subagent/main |
-| `kimi-k2.6`, `kimi-k3` | $60 |
-| `deepseek-v4-flash`, `deepseek-v4.1-flash` | $30 / $60 |
-| `qwen3.7-plus` / `qwen3.6-plus`, `qwen3.8-flash` | $60 |
-| `mimo-v2.6-flash` / `mimo-v2.5` | $60 |
-| `hy3` / `hy4-preview` | $60 / $30 |
-| `longcat-2.0` | $60 |
-| `minimax-m3` / `minimax-m2.7`, `gpt-6-luna` / `gpt-5.6-luna`, `grok-4.7` | $60 |
+| `hy4-flash` | $100 — Hy4.1 Flash, cheapest paid chat model; this repo uses it for both agents (see below) |
+| `glm-5.3-flash` | $60 — fallback reviewer |
+| `kimi-k3.2-flash` | $15 — 1M output tokens; fallback reviewer, needs `temperature: 1` |
+| `glm-5.3` | $200 — flagship GLM, higher per-token price |
+| `kimi-k3.1-pro`, `kimi-k3` | $60 / $15 — 1M output tokens, higher per-token price |
+| `deepseek-v4.1-flash`, `deepseek-v4.1-flash-fast` | $100 / $20 — not used by this repo |
+| `mimo-v2.6-flash`, `qwen3.8-flash`, `minimax-m3.1-flash` | $60 / $30 / $20 |
+| `beam-contributor`, `iceman-contributor-free` | Free — they train on prompts and completions; see below |
+| `longcat-2.5` | $60 |
 
+The full list changes often; `/inference/go/openai/v1/models` is authoritative.
 Usage beyond limits blocks unless **Use balance** (Zen credits) is enabled in the console.
 
-## Free tier
+## Recommended config
 
-Free models disappear without notice, so pair one with a
-[`fallback_models`](../configuration.md#model-fallback) chain. When the free model
-answers "Model is unavailable", the review moves to the next model in the same
-run instead of failing.
+Free and low-cost models can disappear without notice, so pair the primary model with a
+[`fallback_models`](../configuration.md#model-fallback) chain. When a model answers
+"Model is unavailable" or is out of quota, the review moves to the next model in the
+same run instead of failing.
 
-Go's free models come and go: the table above was checked on 2026-10-02, and
-`cat-jam-free` (used by this repo from 2026-10-15 until Go dropped it in
-December 2026) appeared after it. The recommended config is `deepseek-v4.1-flash`
-with `glm-5.3-flash` as fallback, both of which count against the Go plan's
-allowance; any free model must always be paired with
-[`fallback_models`](../configuration.md#model-fallback):
+Hy4.1 Flash (`hy4-flash`) costs $0.07 in / $0.281 out per 1M tokens, supports
+structured output, and gives $100 included monthly usage. It is the current default
+here, with paid fallbacks only. Free contributor models train on prompts, so keep
+them commented out unless your workspace has opted in:
 
 ```yaml
 providers:
   go:
     protocol: openai-chat
-    model: deepseek-v4.1-flash
-    extra_body: { max_tokens: 64000 } # it reasons at length
-    fallback_models:
-      - glm-5.3-flash
-    base_url: https://opencode.ai/zen/go/v1
+    model: hy4-flash
+    base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # Hy4.1 caps output at 65536, reasoning included; 64000 leaves a safety margin, and high can spend all 64k thinking
+    fallback_models:
+      - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
+      - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
+      # - beam-contributor # free; trains on prompts/completions; opt in only with permission
 ```
+
+Hy4.1 Flash accepts `reasoning_effort: "none"` or `"high"`. Use `"none"` for
+reviews: `"high"` can spend the entire 64k output budget thinking and return no
+JSON. The fallback steps above cap GLM and Kimi thinking with `"low"`.
+
+## Free and contributor models
+
+`beam-contributor` (Beam Contributor) is an open-weights sparse MoE reasoning model
+with 1M context. It is free because it trains on your prompts and completions
+(30-day retention, not ZDR) and requires **Allow paid endpoints that train on
+request data** in workspace privacy settings. It is unavailable in some regions.
+
+`iceman-contributor-free` (Iceman Contributor Free) is a stealth model that is free
+for a limited time, also in exchange for training on your data. Do not send private
+code to either model without permission.
 
 **Do not use `longcat-2.5-preview-free` for reviews.** Before it became
 unavailable, `space-bunny-free` was compared against it. Both are
@@ -88,10 +108,10 @@ dropped it in December 2026. A trial of
 `deepseek-v4-flash` finished only 2 of 10 agent calls: it kept thinking until
 it hit even a 16000-token output budget.
 
-This repo now runs `deepseek-v4.1-flash` as the synthesizing reviewer and
-`glm-5.3-flash` as the second one. They were picked on 2026-12-24 from one run
+Earlier on 2026-12-24 this repo benchmarked a DeepSeek + GLM setup on one run
 per setup over 12 past pull requests of a clinic app, with 14 bugs that were
-later confirmed and fixed, judged by hand:
+later confirmed and fixed, judged by hand. The benchmark is kept as history;
+the dogfood config now uses Hy4.1 Flash for both agents:
 
 | Setup | Known bugs found |
 |---|---|
@@ -101,7 +121,7 @@ later confirmed and fixed, judged by hand:
 
 One run each is a small sample, so read a difference of one bug as noise.
 `glm-5.3` could not finish most cases within 32000 output tokens. DeepSeek also
-needs a large `max_tokens` (the config uses 64000).
+needed a large `max_tokens` (the old config used 64000).
 
 Verify before you trust a model on a real diff, not a toy prompt:
 
@@ -160,10 +180,10 @@ every agent. OpenReview's parser tolerates prose *around* JSON, not prose
 > degeneration + gateway 500/503/524s — see [opencode#45533](https://github.com/anomalyco/opencode/issues/45533),
 > [#36889](https://github.com/anomalyco/opencode/issues/36889)). OpenReview retries
 > empties/5xx/429s (`retries:`, default 2) and surfaces total failure in the PR's
-> error block instead of silently approving. For default reviewers we currently
-> recommend `kimi-k2.7-code` (reliable in live runs; needs `extra_body: {temperature: 1}`).
+> error block instead of silently approving. For default reviewers we recommend
+> `hy4-flash`; `kimi-k3.2-flash` is a fallback and needs `extra_body: {temperature: 1}`.
 
-> **Model quirk found by dogfood:** `kimi-k2.7-code` rejects any `temperature`
-> other than `1` (OpenReview defaults to `0.2`). Override per provider:
-> `extra_body: { temperature: 1 }`. If a new model 400s on a parameter, the PR's
-> error block names it — move that parameter into `extra_body`.
+> **Model quirk found by dogfood:** Kimi models such as `kimi-k3.2-flash` require
+> `temperature: 1` (OpenReview defaults to `0.2`). Override per provider or
+> fallback step: `extra_body: { temperature: 1 }`. If a new model 400s on a
+> parameter, the PR's error block names it — move that parameter into `extra_body`.
