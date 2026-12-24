@@ -29,8 +29,8 @@ reviews:
 
 OpenReview calls `POST https://opencode.ai/inference/go/openai/v1/chat/completions`
 (the older `https://opencode.ai/zen/go/v1` alias serves the same models) and sends
-`User-Agent: OpenReview/*` plus a stable per-run `x-opencode-session` header, as Go
-requires for routing/prompt-caching. Only `chat/completions`-listed models work
+`User-Agent: OpenReview/*` plus a stable per-run `x-opencode-session` header as the
+Go API asks clients to do for routing/prompt-caching. Only `chat/completions`-listed models work
 (GPT/Grok/Anthropic-protocol rows in the Go table use other endpoints).
 
 ## Go models on `chat/completions` (checked 2026-12-24, `GET /inference/go/openai/v1/models`)
@@ -69,7 +69,7 @@ providers:
     model: hy4-flash
     base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
-    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # Hy4.1 caps output at 65536, reasoning included; high can spend all 64k thinking
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # Hy4.1 caps output at 65536, reasoning included; 64000 leaves a safety margin, and high can spend all 64k thinking
     fallback_models:
       - { model: glm-5.3-flash, extra_body: { max_tokens: 64000, reasoning_effort: "low" } }
       - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1, reasoning_effort: "low" } }
