@@ -1188,6 +1188,8 @@ export async function run(): Promise<void> {
       logInfo(`Review ${review.id}: ${findings.length} findings -> ${verdict}${counted > 0 ? "" : " (excluded)"}`);
     }
 
+    // Deliberately no checkFailure here: nothing was in scope, and a config
+    // whose reviews are path-scoped must not go red on every unrelated PR.
     if (perReview.length === 0) {
       // Still publish both outputs: a consumer branching on
       // steps.review.outputs.verdict must not see an empty string here (the
