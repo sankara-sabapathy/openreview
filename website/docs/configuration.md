@@ -169,6 +169,7 @@ global_verdict: # merges per-review verdicts
   sticky_comment: true
   # sticky_comment_mode: update # update (default): sticky always shows the latest run | append: every run adds a headed section, history kept in one comment (rotates past ~60KB)
   fail_check_on_request_changes: false # fail CI when verdict is request_changes?
+  fail_check_on_no_review: true        # fail CI when no model returned a usable review
 ```
 
 Top-level keys: `version`, `extends` (optional template inheritance — see

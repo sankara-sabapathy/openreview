@@ -45108,6 +45108,9 @@ const OpenReviewConfig = objectType({
         // adds a headed section to the same comment (history kept, see #69).
         sticky_comment_mode: enumType(["update", "append"]).default("update"),
         fail_check_on_request_changes: booleanType().default(false),
+        // A run where no model returned a usable review is not a pass, so the
+        // check fails unless a repo opts out.
+        fail_check_on_no_review: booleanType().default(true),
     })
         .default({}),
 });
@@ -48647,6 +48650,16 @@ async function runReviewAgents(opts) {
     const merged = mergeSynthesis(labeled, mainResult.findings, mainResult.synthesis);
     return { results, ...merged, synthesis: mainResult.synthesis, reported: labeled.length };
 }
+/** Why the check run should be red, or undefined to leave it green. A run
+ * where nothing was reviewed comes first: a green check there reads as
+ * "reviewed, nothing found". */
+function checkFailure(verdict, status, opts) {
+    if (status === "error" && opts.fail_check_on_no_review)
+        return "OpenReview: nothing was reviewed. No agent returned a usable result; see the warnings above.";
+    if (verdict === "request_changes" && opts.fail_check_on_request_changes)
+        return "OpenReview verdict: request_changes";
+    return undefined;
+}
 /** Run thunks with at most `limit` in flight, preserving result order.
  * Takes thunks, NOT promises: an already-started promise is in flight before
  * the pool can see it, so passing promises caps nothing. */
@@ -49325,6 +49338,8 @@ async function run() {
             }
             logInfo(`Review ${review.id}: ${findings.length} findings -> ${verdict}${counted > 0 ? "" : " (excluded)"}`);
         }
+        // Deliberately no checkFailure here: nothing was in scope, and a config
+        // whose reviews are path-scoped must not go red on every unrelated PR.
         if (perReview.length === 0) {
             // Still publish both outputs: a consumer branching on
             // steps.review.outputs.verdict must not see an empty string here (the
@@ -49503,8 +49518,9 @@ async function run() {
             const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
             logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
         }
-        if (global === "request_changes" && config.global_verdict.fail_check_on_request_changes)
-            core.setFailed("OpenReview verdict: request_changes");
+        const failure = checkFailure(global, status, config.global_verdict);
+        if (failure)
+            core.setFailed(failure);
     }
     catch (e) {
         core.setFailed(e.message);

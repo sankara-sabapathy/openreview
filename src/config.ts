@@ -599,6 +599,9 @@ export const OpenReviewConfig = z.object({
       // adds a headed section to the same comment (history kept, see #69).
       sticky_comment_mode: z.enum(["update", "append"]).default("update"),
       fail_check_on_request_changes: z.boolean().default(false),
+      // A run where no model returned a usable review is not a pass, so the
+      // check fails unless a repo opts out.
+      fail_check_on_no_review: z.boolean().default(true),
     })
     .default({}),
 });
