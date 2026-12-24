@@ -23,6 +23,11 @@ test("request_changes still fails the check when opted in", () => {
   assert.match(checkFailure("request_changes", "ok", opts)!, /request_changes/);
 });
 
+test("opting out of the no-review failure still honours request_changes", () => {
+  const opts = { fail_check_on_request_changes: true, fail_check_on_no_review: false };
+  assert.match(checkFailure("request_changes", "error", opts)!, /request_changes/);
+});
+
 test("fail_check_on_no_review is on unless a config turns it off", () => {
   const config = parseConfig({
     version: 1,
