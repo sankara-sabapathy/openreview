@@ -58,7 +58,8 @@ same run instead of failing.
 
 Hy4.1 Flash (`hy4-flash`) costs $0.07 in / $0.281 out per 1M tokens, supports
 structured output, and gives $100 included monthly usage. It is the current default
-here, with only cheaper-than-flagship fallbacks and a free last resort:
+here, with paid fallbacks only. Free contributor models train on prompts, so keep
+them commented out unless your workspace has opted in:
 
 ```yaml
 providers:
@@ -71,7 +72,7 @@ providers:
     fallback_models:
       - glm-5.3-flash
       - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1 } }
-      - beam-contributor # free; trains on prompts/completions; see below
+      # - beam-contributor # free; trains on prompts/completions; opt in only with permission
 ```
 
 Hy4.1 Flash accepts `extra_body: { reasoning_effort: "none" }` or `"high"`.

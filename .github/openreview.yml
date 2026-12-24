@@ -44,9 +44,9 @@ providers:
   # the cheapest chat model on Go ($0.07 in / $0.281 out per 1M, $100 included
   # monthly usage, 1M context, 64k output including reasoning, ZDR). Fallbacks
   # run only when Hy4.1 Flash is unavailable, out of quota or keeps failing.
-  # `beam-contributor` is free but trains on prompts/completions and needs
-  # "Allow paid endpoints that train on request data" in workspace privacy;
-  # remove it if that is not acceptable. See website/docs/providers/opencode-go.md.
+  # Free contributor models (`beam-contributor`, `iceman-contributor-free`)
+  # train on prompts/completions and are not enabled here.
+  # See website/docs/providers/opencode-go.md for model details.
   opencode:
     # kind: is a deprecated shorthand (anthropic|openai|opencode|openai-compatible).
     # Prefer protocol below; both are shown here for reference.
@@ -73,7 +73,7 @@ providers:
     fallback_models:
       - glm-5.3-flash
       - { model: kimi-k3.2-flash, extra_body: { max_tokens: 64000, temperature: 1 } }
-      - beam-contributor
+      # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
     # retries: 2 # attempts after the first for empty/5xx/429/network (0-5)
     # timeout_s: 420 # per-attempt TOTAL cap in seconds (10-600); 90s idle + 60s/1KB trickle guards always on
     # Named per-model overrides sharing this entry's transport + credential
@@ -87,7 +87,7 @@ providers:
         fallback_models:
           - glm-5.3-flash
           - { model: kimi-k3.2-flash, extra_body: { max_tokens: 32000, temperature: 1 } }
-          - beam-contributor
+          # - beam-contributor # free, but trains on prompts/completions; opt in only with permission
       # free:
       #   model: longcat-2.5-preview-free
       #   json_mode: false
