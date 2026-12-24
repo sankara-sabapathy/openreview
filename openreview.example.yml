@@ -54,7 +54,7 @@ providers:
     # only set keys win, so `{ model: ... }` alone keeps base retries/timeout.
     # models:
     #   flash:
-    #     model: deepseek-v4-flash
+    #     model: hy4-flash
     #   free:
     #     model: longcat-2.5-preview-free
     #     json_mode: false
