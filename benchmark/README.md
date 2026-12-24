@@ -15,7 +15,8 @@ OPENCODE_API_KEY=... npm run bench -- --out run.json --report report.md
 The runner uses `.github/openreview.yml` by default (`--config` to pick
 another). Keys come from the env var each provider's `key_from` names, exactly
 as in the action. Every run spends real provider budget: 12 cases × the
-config's agents.
+config's agents, plus the `main` synthesizer call when `main_mode` is
+`synthesize` (the default).
 
 Re-score a saved run without any API calls, for example with a different
 severity floor or line tolerance:
@@ -29,9 +30,16 @@ case set.
 
 ## What is measured
 
-Each case is reviewed the way the action reviews a PR: `if_paths` scoping,
-`defaults.ignore`, the cross-file context block (built from the case's
-`after/` tree), dedupe and noise controls. Nothing is posted to GitHub.
+Each case is reviewed through the same review orchestrator as the action:
+`if_paths` scoping, `defaults.ignore`, the cross-file context block (built from
+the case's `after/` tree), subagent fan-out followed by `main` synthesis when
+`main_mode: synthesize`, dedupe and noise controls. Nothing is posted to GitHub.
+
+The run JSON records each agent call's normalized usage (total input, cache
+read/write, output, reasoning) and the Markdown report adds a **Usage (tokens)**
+section with calls, uncached input, cache breakdown, output, reasoning, and
+tokens per matched bug. Unknown usage stays unknown; it is never counted as
+zero.
 
 A finding **matches** a seeded bug when it names the same file and either
 

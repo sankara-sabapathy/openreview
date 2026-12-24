@@ -19,17 +19,41 @@ import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type OpenReviewConfig } from "./config.js";
-import { resolveKeysFromEnv, runAgentWithFallback, resolveDottedProvider, assertProviderRefs, type Finding, type AgentOutcome } from "./providers.js";
+import {
+  resolveKeysFromEnv,
+  runAgentWithFallback,
+  resolveDottedProvider,
+  assertProviderRefs,
+  AgentFailedError,
+  addUsage,
+  type Finding,
+  type AgentOutcome,
+  type Usage,
+} from "./providers.js";
+import type { Synthesis } from "./synthesis.js";
 import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex } from "./context.js";
-import { runPooled, loadConfig } from "./main.js";
+import { loadConfig, runReviewAgents } from "./main.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
-  type BenchCase, type CaseScore, type ScoreOptions, type Severity,
+  type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
 } from "./bench-score.js";
 
-type AgentRecord = { review: string; agent: string; provider: string; outcome: AgentOutcome; seconds: number; error?: string };
-type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[] };
+type AgentRecord = {
+  review: string;
+  agent: string;
+  provider: string;
+  model: string;
+  /** "main" is the synthesizer in synthesize mode, or a peer in parallel mode. */
+  role: "main" | "subagent";
+  synthesis: boolean;
+  outcome: AgentOutcome;
+  seconds: number;
+  attempts: number;
+  usage: Usage;
+  error?: string;
+};
+type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[]; usage: Usage };
 type RunFile = { config: string; startedAt: string; cases: CaseRun[] };
 
 async function loadCases(dir: string, only: string[]): Promise<{ c: BenchCase; dir: string }[]> {
@@ -46,6 +70,19 @@ async function loadCases(dir: string, only: string[]): Promise<{ c: BenchCase; d
   }
   return out;
 }
+
+type BenchTask = {
+  findings: Finding[];
+  usage: Usage;
+  seconds: number;
+  attempts: number;
+  startedAt: number;
+  endedAt: number;
+  outcome: AgentOutcome;
+  error?: string;
+  synthesis?: Synthesis;
+  model: string;
+};
 
 async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string, sessionId: string): Promise<CaseRun> {
   const diff = await readFile(join(caseDir, "patch.diff"), "utf8");
@@ -70,29 +107,47 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
       ignore,
     }, repoIndex);
-    const defs = [
-      { ...review.main, name: review.main.name ?? `${review.id}:main` },
-      ...review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` })),
-    ];
-    const tasks = defs.map((a) => async (): Promise<{ findings: Finding[]; rec: AgentRecord }> => {
-      const t0 = Date.now();
-      try {
-        const provider = config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
-        const r = await runAgentWithFallback({
-          agentName: a.name, providerName: a.provider, provider, instructions: a.instructions,
-          diff: scopedDiff, lang: config.defaults.lang ?? "en", keys,
-          maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId, contextBlock, deadlineAt,
-        });
-        return { findings: r.findings, rec: { review: review.id, agent: a.name, provider: a.provider, outcome: r.outcome, seconds: r.seconds } };
-      } catch (e) {
-        return {
-          findings: [],
-          rec: { review: review.id, agent: a.name, provider: a.provider, outcome: "error", seconds: (Date.now() - t0) / 1000, error: (e as Error).message },
-        };
-      }
+    const mainDef = { ...review.main, name: review.main.name ?? `${review.id}:main` };
+    const subDefs = review.subagents.map((s, i) => ({ ...s, name: s.name ?? `${review.id}:sub${i}` }));
+    const synthesize = review.main_mode !== "parallel";
+    const makeTask = (a: { name: string; provider: string; instructions: string }) => {
+      const provider = config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
+      return async (priorFindings?: string): Promise<BenchTask> => {
+        const t0 = Date.now();
+        try {
+          const r = await runAgentWithFallback({
+            agentName: a.name, providerName: a.provider, provider, instructions: a.instructions,
+            diff: scopedDiff, lang: config.defaults.lang ?? "en", keys,
+            maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId, contextBlock, deadlineAt,
+            priorFindings, suggestFixes: review.suggest_fixes ?? true,
+          });
+          return {
+            findings: r.findings, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
+            startedAt: r.startedAt, endedAt: r.endedAt, outcome: r.outcome, synthesis: r.synthesis, model: r.model,
+          };
+        } catch (e) {
+          const failed = e instanceof AgentFailedError ? e : null;
+          const now = Date.now();
+          return {
+            findings: [], usage: failed?.usageTotal ?? null,
+            seconds: failed?.seconds ?? (now - t0) / 1000, attempts: failed?.attempts ?? 1,
+            startedAt: failed?.startedAt ?? t0, endedAt: failed?.endedAt ?? now,
+            outcome: "error", error: (e as Error).message, model: provider.model,
+          };
+        }
+      };
+    };
+    const mainTask = makeTask(mainDef);
+    const subTasks = subDefs.map((a) => makeTask(a)).map((t) => () => t());
+    // Same orchestrator as production: subagents fan out, then `main` verifies
+    // and synthesizes their findings when main_mode is synthesize (default).
+    const { results, findings: merged } = await runReviewAgents({
+      main: mainTask,
+      subs: subTasks,
+      synthesize,
+      maxConcurrency: config.defaults.max_concurrency ?? 4,
     });
-    const results = await runPooled(tasks, config.defaults.max_concurrency ?? 4);
-    let fs = results.flatMap((r) => r.findings);
+    let fs = merged;
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);
     fs = applyNoiseControls(fs, resolveNoise({
       profile: review.profile ?? config.defaults.profile,
@@ -100,11 +155,23 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       max_findings: review.max_findings ?? config.defaults.max_findings,
     })).visible;
     findings.push(...fs);
-    agents.push(...results.map((r) => r.rec));
+    const defs = [mainDef, ...subDefs];
+    agents.push(...defs.map((a, i) => {
+      const r = results[i];
+      return {
+        review: review.id, agent: a.name, provider: a.provider, model: r.model,
+        role: i === 0 ? "main" as const : "subagent" as const,
+        synthesis: synthesize && i === 0,
+        outcome: r.outcome, seconds: r.seconds, attempts: r.attempts, usage: r.usage,
+        ...(r.error ? { error: r.error } : {}),
+      };
+    }));
   }
   const ok = agents.filter((a) => a.outcome === "ok" || a.outcome === "no-findings").length;
-  console.error(`${id}: ${findings.length} finding(s), ${ok}/${agents.length} agent(s) reviewed`);
-  return { id, findings, agents };
+  const usage = agents.reduce<Usage>((sum, a) => addUsage(sum, a.usage), null);
+  const tokens = usage ? `${usage.in}/${usage.out}` : "?/?";
+  console.error(`${id}: ${findings.length} finding(s), ${ok}/${agents.length} agent(s) reviewed, tokens ${tokens}`);
+  return { id, findings, agents, usage };
 }
 
 function score(run: RunFile, cases: BenchCase[], opts: ScoreOptions): { report: string; incomplete: string[] } {
@@ -118,7 +185,12 @@ function score(run: RunFile, cases: BenchCase[], opts: ScoreOptions): { report: 
     // nothing about the reviewer, so it is named instead of hidden in recall.
     const failed = r.agents.filter((a) => a.outcome !== "ok" && a.outcome !== "no-findings");
     if (failed.length) incomplete.push(`${c.id} (${failed.map((a) => `${a.agent}: ${a.outcome}`).join(", ")})`);
-    scores.push(scoreCase(c, r.findings, opts));
+    const sc = scoreCase(c, r.findings, opts);
+    const usages = r.agents.map((a) => (a as AgentRecord).usage ?? null);
+    const tokens = usages.reduce<Usage>((sum, u) => addUsage(sum, u), null);
+    const usage: CaseUsage = { calls: r.agents.length, known: usages.filter((u) => u !== null).length, tokens };
+    sc.usage = usage;
+    scores.push(sc);
   }
   const t = totals(scores);
   const notes = [
