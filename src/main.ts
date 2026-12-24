@@ -378,6 +378,21 @@ export async function runReviewAgents<R extends { findings: Finding[]; synthesis
   return { results, ...merged, synthesis: mainResult.synthesis, reported: labeled.length };
 }
 
+/** Why the check run should be red, or undefined to leave it green. A run
+ * where nothing was reviewed comes first: a green check there reads as
+ * "reviewed, nothing found". */
+export function checkFailure(
+  verdict: Verdict,
+  status: RunStatus,
+  opts: { fail_check_on_request_changes: boolean; fail_check_on_no_review: boolean }
+): string | undefined {
+  if (status === "error" && opts.fail_check_on_no_review)
+    return "OpenReview: nothing was reviewed. No agent returned a usable result; see the warnings above.";
+  if (verdict === "request_changes" && opts.fail_check_on_request_changes)
+    return "OpenReview verdict: request_changes";
+  return undefined;
+}
+
 /** Run thunks with at most `limit` in flight, preserving result order.
  * Takes thunks, NOT promises: an already-started promise is in flight before
  * the pool can see it, so passing promises caps nothing. */
@@ -1368,8 +1383,8 @@ export async function run(): Promise<void> {
       const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
       logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
     }
-    if (global === "request_changes" && config.global_verdict.fail_check_on_request_changes)
-      core.setFailed("OpenReview verdict: request_changes");
+    const failure = checkFailure(global, status, config.global_verdict);
+    if (failure) core.setFailed(failure);
   } catch (e) {
     core.setFailed((e as Error).message);
   }

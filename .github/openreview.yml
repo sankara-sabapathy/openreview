@@ -180,3 +180,4 @@ global_verdict:
   sticky_comment: true
   # sticky_comment_mode: append # update (default): replace the sticky each run | append: keep a per-run history in one comment
   fail_check_on_request_changes: false
+  # fail_check_on_no_review: true # default: red check when no model returned a usable review
