@@ -105,6 +105,76 @@ describe("renderStickyBody (issue #46)", () => {
   });
 });
 
+describe("comment header layout", () => {
+  const logoRe = (size: number) =>
+    new RegExp(
+      `<img src="[^"]+/assets/logo\\.svg" width="${size}" height="${size}" align="middle" alt="" />`
+    );
+
+  it("sticky header keeps the marker first and puts the logo inline with the h2", () => {
+    const body = renderStickyBody({
+      ...base,
+      verdict: "comment",
+      status: "ok",
+      perReview: [{ id: "r", verdict: "comment", count: 0, counted: true }],
+    });
+    const lines = body.split("\n");
+    assert.equal(lines[0], STICKY_MARKER, "sticky marker must stay on the first line");
+    assert.match(
+      lines[1],
+      new RegExp(`^## ${logoRe(28).source} OpenReview AI — COMMENT$`)
+    );
+    assert.equal(lines[2], "", "exactly one blank line between header and body");
+    assert.ok(lines[3] && lines[3].length > 0, "body must start after the separator");
+    assert.doesNotMatch(body, /align="left"/, "no float hack");
+    assert.doesNotMatch(body, /<br \/>/, "no stray <br /> spacer");
+  });
+
+  it("append-mode fresh body brands the first heading inline, not on its own line", async () => {
+    const calls: any = {};
+    const octokit = {
+      paginate: async () => [],
+      rest: {
+        issues: {
+          listComments: () => {},
+          createComment: async (p: any) => { calls.created = p; },
+          updateComment: async () => {},
+        },
+      },
+    } as any;
+    await appendStickySection(octokit, "o", "r", 7, "### `abc1234` — COMMENT\nbody line");
+    const lines = calls.created.body.split("\n");
+    assert.equal(lines[0], STICKY_MARKER);
+    assert.match(
+      lines[1],
+      new RegExp(`^### ${logoRe(20).source} \`abc1234\` — COMMENT$`)
+    );
+    assert.equal(lines[2], "body line");
+    assert.doesNotMatch(calls.created.body, /align="left"/);
+  });
+
+  it("inline review summary uses the same inline, vertically centered logo", async () => {
+    const ranges = new Map([["src/a.ts", [{ start: 1, end: 100 }]]]);
+    let review: any;
+    const octokit = {
+      rest: { pulls: { createReview: async (p: any) => { review = p; } } },
+    } as any;
+    await createInlineReview(
+      octokit, "o", "r", 1, "sha", "comment",
+      [{ file: "src/a.ts", comment: "file-level note" }],
+      ranges
+    );
+    const lines = review.body.split("\n");
+    assert.match(
+      lines[0],
+      new RegExp(`^${logoRe(20).source} \\*\\*OpenReview AI:\\*\\* comment \\(1 findings\\)$`)
+    );
+    assert.equal(lines[1], "");
+    assert.equal(lines[2], "**File-level notes:**");
+    assert.doesNotMatch(review.body, /align="left"/);
+  });
+});
+
 describe("countsAsReview", () => {
   it("only ok / no-findings may vote", () => {
     const voting: AgentOutcome[] = ["ok", "no-findings"];
