@@ -39,9 +39,11 @@ defaults:
   # max_findings: 10
 
 providers:
-  # --- Active: OpenCode Go, free tier ---
-  # This repo reviews itself with the free `cat-jam-free` model.
-  # Other free-tier candidates are not usable in our tests:
+  # --- Active: OpenCode Go subscription ---
+  # This repo reviews itself with `glm-5.3-flash` on the paid Go plan.
+  # The free `cat-jam-free` model was dropped from Go in December 2026
+  # (400 "Model cat-jam-free isn't included in OpenCode Go"), and the other
+  # free-tier candidates were not usable in our tests:
   #   - longcat-2.5-preview-free : returns prose instead of JSON
   # deepseek-v4-flash / space-bunny-free failed earlier.
   # See website/docs/providers/opencode-go.md for model details.
@@ -50,7 +52,7 @@ providers:
     # Prefer protocol below; both are shown here for reference.
     kind: opencode
     protocol: openai-chat # openai-chat | anthropic-messages
-    model: cat-jam-free
+    model: glm-5.3-flash
     base_url: https://opencode.ai/zen/go/v1
     key_from: secrets.OPENCODE_API_KEY # any $NAME: "secrets.FOO" | "env.FOO"
     # json_mode stays TRUE (the default). Turning it off removes
@@ -63,13 +65,12 @@ providers:
     # json_mode: true # set false ONLY for providers that reject response_format
     # extra_body: { temperature: 0.1 } # extra JSON body fields merged into requests
     extra_body: { reasoning_effort: "low", max_tokens: 16000 }
-    # Tried in order when cat-jam-free is unavailable, out of quota or keeps
+    # Tried in order when glm-5.3-flash is unavailable, out of quota or keeps
     # failing (issue #101). Same base_url + key; a step may be a bare model id
     # or { model, retries, timeout_s, json_mode, extra_body } (set keys win).
-    # glm-5.3-flash spends paid Go allowance, so it only runs when the free
-    # model is gone. Auth errors (401/403) never fall back: the key is shared.
+    # Auth errors (401/403) never fall back: the key is shared.
     fallback_models:
-      - glm-5.3-flash
+      - kimi-k3
       # - { model: deepseek-v4.1-flash, extra_body: { reasoning_effort: "low" } }
     # retries: 2 # attempts after the first for empty/5xx/429/network (0-5)
     # timeout_s: 420 # per-attempt TOTAL cap in seconds (10-600); 90s idle + 60s/1KB trickle guards always on
