@@ -45037,7 +45037,12 @@ const ReviewConfig = objectType({
     strategy: enumType(["any", "all", "majority"]).default("any"),
     // Extra full files to include as context (globs, repo-relative).
     context_files: arrayType(stringType()).default([]),
-    // Include full content of changed in-scope files (bounded by max_context_chars).
+    // How changed files are supplied as cross-file context:
+    // auto (default) = enclosing-function/hunk excerpts; full = whole changed
+    // files (pre-0.19 behavior); off = no context block at all.
+    context_mode: enumType(["auto", "full", "off"]).optional(),
+    // Legacy alias for context_mode: true => full, false => auto (when context_mode
+    // is not set). Kept working for existing configs; new configs use context_mode.
     include_full_files: booleanType().optional(),
     // Per-review context budget override (defaults to defaults.max_context_chars).
     max_context_chars: numberType().int().nonnegative().optional(),
@@ -45092,7 +45097,9 @@ const OpenReviewConfig = objectType({
         // providers and turns retries into a 429 storm.
         max_concurrency: numberType().int().min(1).max(32).default(4),
         max_context_chars: numberType().int().nonnegative().default(20000),
-        include_full_files: booleanType().default(true),
+        context_mode: enumType(["auto", "full", "off"]).optional(),
+        // Legacy alias; when unset, context_mode defaults to auto.
+        include_full_files: booleanType().optional(),
         // Noise defaults (issue #21). Severity stays owned by verdict.min_severity.
         profile: enumType(["quiet", "balanced", "assertive"]).default("balanced"),
         min_confidence: numberType().min(0).max(1).optional(),
@@ -45467,7 +45474,9 @@ function mergeSynthesis(labeled, synthFindings, synth) {
             return;
         }
         const origins = srcs.map((id) => byId.get(id));
-        const agents = [...new Set(origins.map((o) => o.agent))];
+        // Pre-deduped subagent findings carry "a+b" attribution; split it so a
+        // merged result keeps one clean ballot per source agent.
+        const agents = [...new Set(origins.flatMap((o) => o.agent.split("+").map((s) => s.trim()).filter(Boolean)))];
         // Validation inherits through the merge (issue #18): the synthesizer
         // never sees the prior round itself, so a merged finding keeps its
         // sources' verdict — fixed only when every source says fixed.
@@ -48047,6 +48056,19 @@ const SKIP_EXT = new Set([
     ".ttf",
     ".ico",
 ]);
+/** Resolve the effective context strategy. `context_mode` wins over the legacy
+ * `include_full_files` alias; with neither set, auto is the default. */
+function resolveContextMode(review, defaults) {
+    if (review.context_mode)
+        return review.context_mode;
+    if (defaults.context_mode)
+        return defaults.context_mode;
+    if (review.include_full_files !== undefined)
+        return review.include_full_files ? "full" : "auto";
+    if (defaults.include_full_files !== undefined)
+        return defaults.include_full_files ? "full" : "auto";
+    return "auto";
+}
 function walkFiles(root, ignore, out = []) {
     return walkInto(root, root, ignore, out);
 }
@@ -48352,8 +48374,172 @@ function readCached(index, root, rel, cap) {
  * excerpt hunting is best-effort, so cap the scan and spend the char budget
  * on excerpts that were actually found. */
 const MAX_CALLER_SCAN_BYTES = 2_000_000;
+/** First pass for the legacy task only: keep auto excerpts bounded. */
+const MAX_EXCERPT_LINES = 160;
+const EXCERPT_HEADER_LINES = 20;
+function indentOf(line) {
+    const ws = /^[\t ]*/.exec(line)?.[0] ?? "";
+    return ws.replace(/\t/g, "  ").length;
+}
+function isDefinitionLine(line) {
+    const t = line.trim();
+    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*"))
+        return false;
+    return (/^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum)\b/.test(t) ||
+        /^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/.test(t) ||
+        /^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/.test(t) ||
+        /^class\s+[A-Za-z_]\w*/.test(t) ||
+        /^func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(/.test(t) ||
+        /^(?:(?:public|private|protected|static|final|abstract|synchronized)\s+)+(?:[\w<>\[\],.?]+\s+)+[A-Za-z_$][\w$]*\s*\(/.test(t));
+}
+function braceDelta(line) {
+    let d = 0;
+    for (const ch of line) {
+        if (ch === "{")
+            d++;
+        else if (ch === "}")
+            d--;
+    }
+    return d;
+}
+/** Expand a changed hunk to the function/class/block that encloses it. This is
+ * heuristic (no parser dependency): nearest definition above with compatible
+ * indentation, then brace matching or indentation to its end; fallback is a
+ * small ±8-line window. Context only, never used for grounding findings. */
+function enclosingRange(lines, start, end) {
+    const s = Math.max(1, Math.min(start, lines.length));
+    const e = Math.max(s, Math.min(end, lines.length));
+    const targetIndent = indentOf(lines[s - 1] ?? "");
+    let def = -1;
+    let defIndent = 0;
+    for (let i = s - 1; i >= 0 && i >= s - 1 - 80; i--) {
+        if (!isDefinitionLine(lines[i]))
+            continue;
+        const ind = indentOf(lines[i]);
+        // A container definition must be shallower than the changed body; the
+        // changed line itself may be the declaration (e.g. editing a signature).
+        if (i === s - 1 || ind < targetIndent) {
+            def = i;
+            defIndent = ind;
+            break;
+        }
+    }
+    let from;
+    let to;
+    if (def < 0) {
+        from = Math.max(0, s - 1 - 8);
+        to = Math.min(lines.length - 1, e - 1 + 8);
+    }
+    else {
+        from = def;
+        const pyLike = /^\s*(?:async\s+)?def\s|^\s*class\s+[A-Za-z_]\w*\s*:/.test(lines[def]);
+        if (pyLike) {
+            to = def;
+            for (let i = def + 1; i < lines.length; i++) {
+                if (!lines[i].trim()) {
+                    to = i;
+                    continue;
+                }
+                if (indentOf(lines[i]) <= defIndent)
+                    break;
+                to = i;
+            }
+        }
+        else {
+            let depth = 0;
+            let seen = false;
+            to = def;
+            for (let i = def; i < lines.length && i < def + MAX_EXCERPT_LINES; i++) {
+                const d = braceDelta(lines[i]);
+                if (d > 0)
+                    seen = true;
+                depth = Math.max(0, depth + d);
+                to = i;
+                if (seen && depth === 0)
+                    break;
+            }
+            if (!seen)
+                to = Math.min(lines.length - 1, Math.max(e - 1, def + 8));
+        }
+        to = Math.max(to, e - 1);
+    }
+    if (to - from + 1 > MAX_EXCERPT_LINES) {
+        from = Math.max(from, Math.min(s - 1 - 20, to - MAX_EXCERPT_LINES + 1));
+        to = Math.min(to, from + MAX_EXCERPT_LINES - 1);
+    }
+    return [from + 1, to + 1];
+}
+/** Render line-numbered context around changed ranges, excluding lines already
+ * in the diff hunks (the diff is sent separately, so repeating them is waste).
+ * Overlapping blocks are merged; a short file header (imports/types) is kept
+ * when the first block starts well below it. Returns null when there are no
+ * usable ranges, and "" when every enclosing line is already covered by a hunk. */
+function renderChangeExcerpts(content, ranges) {
+    if (!ranges || ranges.length === 0)
+        return null;
+    const lines = content.split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === "")
+        lines.pop();
+    if (lines.length === 0)
+        return "";
+    const valid = ranges
+        .filter((r) => r.length === 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]))
+        .map(([a, b]) => [Math.max(1, Math.min(a, lines.length)), Math.max(1, Math.min(b, lines.length))])
+        .filter(([a, b]) => a <= b)
+        .sort((x, y) => x[0] - y[0]);
+    if (valid.length === 0)
+        return null;
+    const covered = [];
+    for (const r of valid) {
+        const last = covered[covered.length - 1];
+        if (last && r[0] <= last[1] + 1)
+            last[1] = Math.max(last[1], r[1]);
+        else
+            covered.push([r[0], r[1]]);
+    }
+    const isCovered = (n) => covered.some(([a, b]) => n >= a && n <= b);
+    const selected = valid
+        .map(([a, b]) => enclosingRange(lines, a, b))
+        .sort((x, y) => x[0] - y[0]);
+    if (selected[0][0] > EXCERPT_HEADER_LINES + 2) {
+        selected.unshift([1, Math.min(EXCERPT_HEADER_LINES, lines.length)]);
+    }
+    const merged = [];
+    for (const r of selected) {
+        const last = merged[merged.length - 1];
+        if (last && r[0] <= last[1] + 1)
+            last[1] = Math.max(last[1], r[1]);
+        else
+            merged.push([r[0], r[1]]);
+    }
+    const out = [];
+    for (const [a, b] of merged) {
+        let start = -1;
+        let end = -1;
+        const flush = () => {
+            if (start < 0)
+                return;
+            out.push(`--- lines ${start}-${end} ---`);
+            for (let i = start; i <= end; i++)
+                out.push(`${i}: ${lines[i - 1]}`);
+            start = -1;
+            end = -1;
+        };
+        for (let i = a; i <= b; i++) {
+            if (isCovered(i)) {
+                flush();
+                continue;
+            }
+            if (start < 0)
+                start = i;
+            end = i;
+        }
+        flush();
+    }
+    return out.join("\n");
+}
 /**
- * Build a <context> block: full changed files + extra globs + call-site
+ * Build a <context> block: changed-file evidence + extra globs + call-site
  * excerpts for top-level symbols defined in changed files. Bounded by budget.
  *
  * Pass a RepoIndex built once per run to share the walk + reads across
@@ -48362,6 +48548,12 @@ const MAX_CALLER_SCAN_BYTES = 2_000_000;
  */
 function buildContextBlock(input, repoIndex) {
     const budget = input.maxContextChars;
+    const mode = input.mode;
+    if (mode === "off") {
+        const stats = "context: disabled (context_mode=off)";
+        logInfo(stats);
+        return { block: "", stats };
+    }
     if (budget <= 0) {
         const stats = "context: disabled (max_context_chars <= 0)";
         logInfo(stats);
@@ -48390,37 +48582,61 @@ function buildContextBlock(input, repoIndex) {
         return true;
     };
     const pushed = new Set(); // files actually in the prompt (differs from read set)
+    const auto = mode === "auto";
+    const full = mode === "full" || (mode === undefined && input.includeFullFiles);
     let fullCount = 0;
+    let excerptCount = 0;
     let extraCount = 0;
     let callerCount = 0;
     const warnings = [];
-    // 1. Full content of changed in-scope files. A shared index built for
-    // another root must not serve its cache here (both are exported): verify
-    // first, fall back to direct reads on mismatch (dogfood on #74).
+    // 1. Changed in-scope files. A shared index built for another root must not
+    // serve its cache here (both are exported): verify first, fall back to
+    // direct reads on mismatch (dogfood on #74). Auto mode sends only excerpts
+    // around changed hunks (plus a short header); full mode sends whole files.
     const indexUsable = !!repoIndex && external_node_path_namespaceObject.resolve(repoIndex.root) === external_node_path_namespaceObject.resolve(input.repoRoot);
     if (repoIndex && !indexUsable)
         logWarning("context: shared index root mismatch, rebuilt privately");
     const changedContents = new Map();
-    if (input.includeFullFiles) {
-        for (const f of input.scopedFiles) {
-            const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
-            if (content === null)
-                continue;
-            changedContents.set(f, content);
-            if (push(`--- full file: ${f} ---\n${content}`)) {
-                fullCount++;
+    for (const f of input.scopedFiles) {
+        const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
+        if (content === null)
+            continue;
+        changedContents.set(f, content);
+        if (!auto && !full)
+            continue;
+        if (auto) {
+            const excerpts = renderChangeExcerpts(content, input.changedRanges?.get(f));
+            const fullBlock = `--- full file: ${f} ---\n${content}`;
+            const excerptBlock = excerpts === null ? null : `--- changed excerpts: ${f} ---\n${excerpts}`;
+            // Auto never sends more than full mode would: when hunk ranges are
+            // missing or the excerpt is not materially smaller (tiny files), send the
+            // whole file instead of a line-numbered re-rendering of nearly all of it.
+            if (excerpts === "") {
+                // The diff already covers every enclosing line; nothing outside the
+                // hunks to add. Still mark it pushed so not treated as a caller file.
+                pushed.add(f);
+            }
+            else if (excerptBlock === null || excerptBlock.length >= fullBlock.length) {
+                if (push(fullBlock)) {
+                    fullCount++;
+                    pushed.add(f);
+                }
+                else
+                    break;
+            }
+            else if (push(excerptBlock)) {
+                excerptCount++;
                 pushed.add(f);
             }
             else
                 break;
         }
-    }
-    else {
-        for (const f of input.scopedFiles) {
-            const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
-            if (content !== null)
-                changedContents.set(f, content);
+        else if (push(`--- full file: ${f} ---\n${content}`)) {
+            fullCount++;
+            pushed.add(f);
         }
+        else
+            break;
     }
     // Defined names across all changed files, computed once: the caller scan
     // below is per-name, not per-(file × name).
@@ -48538,7 +48754,9 @@ function buildContextBlock(input, repoIndex) {
                 break;
         }
     }
-    let stats = `context: ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`;
+    let stats = auto
+        ? `context(auto): ${excerptCount} excerpt(s), ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`
+        : `context: ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`;
     if (definedNames.length > 0)
         stats += `; scanned ~${Math.round(scannedBytes / 1024)}KB/${Math.round(MAX_CALLER_SCAN_BYTES / 1024)}KB`;
     if (warnings.length > 0) {
@@ -48838,11 +49056,27 @@ async function runReviewAgents(opts) {
         return { results, findings: results.flatMap((r) => r.findings), dismissed: [], reported: 0 };
     }
     const subResults = await runPooled(subs, maxConcurrency);
-    const labeled = labelFindings(subResults.flatMap((r) => r.findings));
+    const subFindings = subResults.flatMap((r) => r.findings);
+    const deduped = opts.dedupeSubFindings ? dedupeFindings(subFindings) : subFindings;
+    const labeled = labelFindings(deduped);
+    if (labeled.length === 0) {
+        // Nothing to synthesize. Run main as a plain reviewer so a single-agent
+        // frugal pass does not pay for the synthesis schema/summary/prose, and a
+        // silent subagent pass still gets the lead's independent check. It keeps
+        // its cross-file context on this path.
+        const mainResult = await main();
+        const results = [mainResult, ...subResults];
+        return {
+            results,
+            findings: [...mainResult.findings, ...subFindings],
+            dismissed: [],
+            reported: 0,
+        };
+    }
     const mainResult = await main(renderPriorFindings(labeled));
     const results = [mainResult, ...subResults];
     if (!mainResult.synthesis) {
-        return { results, findings: subResults.flatMap((r) => r.findings), dismissed: [], reported: labeled.length };
+        return { results, findings: subFindings, dismissed: [], reported: labeled.length };
     }
     const merged = mergeSynthesis(labeled, mainResult.findings, mainResult.synthesis);
     return { results, ...merged, synthesis: mainResult.synthesis, reported: labeled.length };
@@ -49222,16 +49456,19 @@ async function run() {
             const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
             let diffBatches;
             if (scopedDiff.length <= maxDiffChars) {
-                diffBatches = [scopedDiff];
+                diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
             }
             else {
                 // Leaves room for the batch note so the agent's cut never lands in a patch.
                 const plan = planDiffBatches(scopedFiles, useParsed, maxDiffChars - 300, config.defaults.max_diff_batches ?? 3);
                 const n = plan.batches.length;
-                diffBatches = plan.batches.map((batchFiles, i) => `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
-                    scopeDiff(batchFiles, useParsed, 0));
+                diffBatches = plan.batches.map((batchFiles, i) => ({
+                    files: batchFiles,
+                    diff: `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
+                        scopeDiff(batchFiles, useParsed, 0),
+                }));
                 if (diffBatches.length === 0)
-                    diffBatches = [scopedDiff];
+                    diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
                 const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
                 if (n > 1 || plan.leftOut.length > 0 || plan.oversized.length > 0) {
                     const names = (list) => list.slice(0, 10).map((f) => `\`${f}\``).join(", ") +
@@ -49247,15 +49484,27 @@ async function run() {
             }
             logDebug(`Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
                 `(${scopedDiff.length} chars)`);
-            // Cross-file context (issue #20): full files + call-site excerpts, budgeted.
-            const { block: contextBlock } = buildContextBlock({
+            // Cross-file context (issue #20): selected evidence per batch, budgeted.
+            // A /review checkout without the PR head keeps the old no-full-files path
+            // (callers/context_files still allowed; stale changed files are not sent).
+            const contextMode = prCodeOnDisk ? resolveContextMode(review, config.defaults) : undefined;
+            const includeFullFiles = prCodeOnDisk && contextMode === "full";
+            const changedRanges = new Map();
+            for (const p of useParsed) {
+                changedRanges.set(p.file, parseHunkRanges(p.patch).map((r) => [r.start, r.end]));
+            }
+            // Build one context block per batch, not one for the whole review: a
+            // batch's agents should only pay for (and be distracted by) its files.
+            const contextBlocks = diffBatches.map((batch) => buildContextBlock({
                 repoRoot: process.cwd(),
-                scopedFiles,
+                scopedFiles: batch.files,
                 contextFiles: review.context_files,
-                includeFullFiles: prCodeOnDisk && (review.include_full_files ?? config.defaults.include_full_files ?? true),
+                includeFullFiles,
+                mode: contextMode,
+                changedRanges,
                 maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
                 ignore: config.defaults.ignore ?? [],
-            }, repoIndex);
+            }, repoIndex).block);
             // Prior-round carry for incremental reviews (issue #18). Rendered once
             // per review; subagents validate each entry, the synthesizer inherits
             // through its cited sources (see mergeSynthesis).
@@ -49368,17 +49617,19 @@ async function run() {
                     };
                 };
                 return async (priorFindings) => {
-                    const callBatch = (diff) => runAgentWithFallback({
+                    const callBatch = (i) => runAgentWithFallback({
                         agentName: a.name,
                         providerName: a.provider,
                         provider: p,
                         instructions: a.instructions,
-                        diff,
+                        diff: diffBatches[i].diff,
                         lang: config.defaults.lang ?? "en",
                         keys,
                         maxDiffChars: config.defaults.max_diff_chars ?? 80000,
                         sessionId,
-                        contextBlock,
+                        // The synthesizer already gets the diff + findings; skipping the
+                        // cross-file context keeps that second full pass slimmer.
+                        contextBlock: priorFindings !== undefined ? undefined : contextBlocks[i],
                         deadlineAt,
                         priorFindings,
                         // Validation duty sits with the subagents; the synthesizer
@@ -49401,7 +49652,7 @@ async function run() {
                         legs: result.legs,
                     });
                     if (diffBatches.length === 1) {
-                        return callBatch(diffBatches[0]).then(toTask).catch(failedTask);
+                        return callBatch(0).then(toTask).catch(failedTask);
                     }
                     const parts = [];
                     for (let i = 0; i < diffBatches.length; i++) {
@@ -49411,7 +49662,7 @@ async function run() {
                             break;
                         }
                         try {
-                            parts.push(toTask(await callBatch(diffBatches[i])));
+                            parts.push(toTask(await callBatch(i)));
                         }
                         catch (e) {
                             if (parts.length === 0)
@@ -49439,6 +49690,7 @@ async function run() {
                 subs: subTasks,
                 synthesize,
                 maxConcurrency,
+                dedupeSubFindings: review.verdict.deduplicate,
             });
             let findings = merged;
             if (synthesis) {

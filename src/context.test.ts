@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, symlinkSync, rmSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { extractDefinedNames, maskTemplateLiterals, buildContextBlock, buildRepoIndex, MAX_CALLER_SCAN_BYTES } from "./context.js";
+import { extractDefinedNames, maskTemplateLiterals, buildContextBlock, buildRepoIndex, resolveContextMode, MAX_CALLER_SCAN_BYTES } from "./context.js";
 import { combineBallots, decideReviewVerdict, matchesAny } from "./reviewer.js";
 import { isRetryableError } from "./providers.js";
 
@@ -174,6 +174,110 @@ describe("buildContextBlock", () => {
       ignore: [],
     });
     assert.ok(r.block.length <= 700);
+  });
+});
+
+describe("context_mode auto (M2)", () => {
+  it("resolves explicit mode first, then the legacy include_full_files alias, defaulting to auto", () => {
+    assert.equal(resolveContextMode({}, {}), "auto");
+    assert.equal(resolveContextMode({ include_full_files: true }, {}), "full");
+    assert.equal(resolveContextMode({ include_full_files: false }, {}), "auto");
+    assert.equal(resolveContextMode({}, { include_full_files: true }), "full");
+    assert.equal(resolveContextMode({ context_mode: "off" }, { include_full_files: true }), "off");
+    assert.equal(resolveContextMode({ context_mode: "full" }, { context_mode: "auto" }), "full");
+    assert.equal(resolveContextMode({}, { context_mode: "full" }), "full");
+  });
+
+  it("sends enclosing-function excerpts + header, not unrelated functions or the whole file", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "or-auto-"));
+    try {
+      const lines = [
+        'import { helper } from "./helper";',
+        "",
+        ...Array.from({ length: 18 }, (_, i) => `const filler${i} = ${i};`),
+        "",
+        "export function unrelatedBefore() {",
+        "  return 'not near the change';",
+        "}",
+        "",
+        "export function target() {",
+        "  const before = 1;",
+        "  const changed = helper(before);",
+        "  return changed;",
+        "}",
+        "",
+        "export function unrelatedAfter() {",
+        "  return 'also not near the change';",
+        "}",
+        "",
+      ];
+      writeFileSync(path.join(dir, "a.ts"), lines.join("\n"));
+      const changeLine = lines.indexOf("  const changed = helper(before);") + 1;
+      const r = buildContextBlock({
+        repoRoot: dir,
+        scopedFiles: ["a.ts"],
+        contextFiles: [],
+        includeFullFiles: false,
+        mode: "auto",
+        changedRanges: new Map([["a.ts", [[changeLine, changeLine]]]]),
+        maxContextChars: 20000,
+        ignore: [],
+      });
+      assert.match(r.block, /--- changed excerpts: a\.ts ---/);
+      assert.match(r.block, /import \{ helper \}/); // file header (imports/types)
+      assert.match(r.block, /export function target\(\) \{/);
+      assert.match(r.block, /29:   return changed;/);
+      assert.ok(
+        !r.block.includes(`${changeLine}: `),
+        "changed hunk line is already in the diff and must not be duplicated in context"
+      );
+      assert.ok(!r.block.includes("unrelatedBefore"), "unrelated earlier function leaked");
+      assert.ok(!r.block.includes("unrelatedAfter"), "unrelated later function leaked");
+      assert.ok(!r.block.includes("--- full file:"), "auto must not send the full file");
+      assert.match(r.stats, /context\(auto\): 1 excerpt\(s\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto fails open to the full file when no hunk ranges are available", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "or-auto-"));
+    try {
+      writeFileSync(path.join(dir, "a.ts"), "export function a() { return 1; }\n");
+      const r = buildContextBlock({
+        repoRoot: dir,
+        scopedFiles: ["a.ts"],
+        contextFiles: [],
+        includeFullFiles: false,
+        mode: "auto",
+        maxContextChars: 20000,
+        ignore: [],
+      });
+      assert.match(r.block, /--- full file: a\.ts ---/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("off disables the whole context block, including explicit context_files", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "or-auto-"));
+    try {
+      writeFileSync(path.join(dir, "a.ts"), "export function a() { return 1; }\n");
+      writeFileSync(path.join(dir, "extra.ts"), "export const x = 1;\n");
+      const r = buildContextBlock({
+        repoRoot: dir,
+        scopedFiles: ["a.ts"],
+        contextFiles: ["extra.ts"],
+        includeFullFiles: true,
+        mode: "off",
+        maxContextChars: 20000,
+        ignore: [],
+      });
+      assert.equal(r.block, "");
+      assert.match(r.stats, /context_mode=off/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
