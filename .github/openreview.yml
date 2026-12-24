@@ -84,6 +84,7 @@ providers:
     models:
       flash:
         model: hy4-flash
+        # Models shallow-replace extra_body, so repeat reasoning_effort here.
         extra_body: { max_tokens: 32000, reasoning_effort: "none" }
         # An entry inherits the base chain unless it sets its own.
         fallback_models:

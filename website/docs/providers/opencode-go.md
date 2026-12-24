@@ -16,6 +16,7 @@ providers:
     model: hy4-flash # see table
     base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" } # see Recommended config
 reviews:
   - id: general-quality
     main:
