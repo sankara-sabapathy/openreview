@@ -35,8 +35,8 @@ requires for routing/prompt-caching. Only `chat/completions`-listed models work
 
 | Model ID | Monthly included usage |
 |---|---|
-| `cat-jam-free`, `space-bunny-free`, `longcat-2.5-preview-free` | **Free / unlimited (limited time)**. `cat-jam-free` is what this repo uses; `space-bunny-free` has answered "Model is unavailable" since 2026-10-13; `longcat-2.5-preview-free` is not review-capable. See below |
-| `glm-5.3-flash` | $60 — good all-round reviewer |
+| `cat-jam-free`, `space-bunny-free`, `longcat-2.5-preview-free` | **Free / unlimited (limited time)**. `cat-jam-free` was dropped from Go in December 2026 (400 "isn't included in OpenCode Go"); `space-bunny-free` has answered "Model is unavailable" since 2026-10-13; `longcat-2.5-preview-free` is not review-capable. See below |
+| `glm-5.3-flash` | $60 — good all-round reviewer; what this repo uses (fallback `kimi-k3`) since 2026-12-24 |
 | `kimi-k2.7-code` | $60 — coding specialist, good subagent/main |
 | `kimi-k2.6`, `kimi-k3` | $60 |
 | `deepseek-v4-flash`, `deepseek-v4.1-flash` | $30 / $60 |
@@ -56,8 +56,8 @@ answers "Model is unavailable", the review moves to the next model in the same
 run instead of failing.
 
 Go's free models change without notice: the table above was checked on
-2026-10-02, and `cat-jam-free` (used by this repo since 2026-10-15) appeared
-after it. For a PR on every push, free models are the sensible default
+2026-10-02, and `cat-jam-free` (used by this repo from 2026-10-15 until Go
+dropped it in December 2026) appeared after it. For a PR on every push, free models are the sensible default
 — usage is only a few thousand tokens per review, and subscription minutes add up
 fast over a busy repo:
 
@@ -79,7 +79,8 @@ free and both reason, but on a full-size diff `longcat-2.5-preview-free` answers
 could a much harder prompt instruction. `space-bunny-free` honours the JSON
 contract on real diffs. This repo reviewed itself with it until OpenCode began
 answering it with `Upstream request failed: Model is unavailable` (2026-10-13).
-It now uses `cat-jam-free`, which reviewed 2/2 in a few seconds. A trial of
+It then used `cat-jam-free`, which reviewed 2/2 in a few seconds, until Go
+dropped it in December 2026; it now runs `glm-5.3-flash` with `kimi-k3` as fallback. A trial of
 `deepseek-v4-flash` finished only 2 of 10 agent calls: it kept thinking until
 it hit even a 16000-token output budget.
 
