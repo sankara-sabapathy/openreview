@@ -3,8 +3,29 @@
  * so the matching rules are unit-tested and a saved run can be re-scored
  * without spending provider budget.
  */
+import { addUsage, formatTokens, uncachedInput, type TokenUsage, type Usage } from "./providers.js";
 
 export type Severity = "high" | "medium" | "suggestion";
+
+/** Token/call accounting for one benchmark case. `known` counts calls whose
+ * provider reported usage; unknown calls are never treated as zero spend. */
+export type CaseUsage = {
+  calls: number;
+  known: number;
+  tokens: TokenUsage | null;
+};
+
+export function mergeCaseUsage(usages: CaseUsage[]): CaseUsage {
+  let calls = 0;
+  let known = 0;
+  let tokens: Usage = null;
+  for (const u of usages) {
+    calls += u.calls;
+    known += u.known;
+    tokens = addUsage(tokens, u.tokens);
+  }
+  return { calls, known, tokens };
+}
 
 /** One seeded bug. `lines` are new-file line numbers, inclusive. */
 export type ExpectedBug = {
@@ -84,6 +105,8 @@ export type CaseScore = {
   found: string[];
   missed: string[];
   falsePositives: ScoredFinding[];
+  /** Attached by the runner from provider usage; absent on old replay files. */
+  usage?: CaseUsage;
 };
 
 /**
@@ -147,6 +170,8 @@ export type Totals = {
   f1: number | null;
   /** False positives on cases with no seeded bugs. */
   cleanCaseFalsePositives: number;
+  /** Token/call accounting across all cases; calls is 0 for old score-only callers. */
+  usage: CaseUsage;
 };
 
 export function totals(scores: CaseScore[]): Totals {
@@ -170,26 +195,57 @@ export function totals(scores: CaseScore[]): Totals {
     recall,
     f1,
     cleanCaseFalsePositives: scores.filter((s) => s.bugs === 0).reduce((n, s) => n + s.fp, 0),
+    usage: mergeCaseUsage(scores.map((s) => s.usage ?? { calls: 0, known: 0, tokens: null })),
   };
 }
 
 const pct = (x: number | null) => (x === null ? "n/a" : `${(x * 100).toFixed(1)}%`);
 
-/** Markdown report: per-case table, then totals. */
+/** Markdown report: per-case quality table, totals, then token usage. */
 export function renderReport(scores: CaseScore[], t: Totals, notes: string[] = []): string {
   const rows = scores.map(
     (s) =>
       `| ${s.id} | ${s.bugs} | ${s.findings} | ${s.tp} | ${s.fp} | ${s.fn} | ${s.missed.join(", ") || "—"} |`
   );
-  return [
+  const lines = [
     "| case | bugs | findings | TP | FP | FN | missed |",
     "|---|---:|---:|---:|---:|---:|---|",
     ...rows,
     "",
     `**Precision ${pct(t.precision)}** (${t.tp}/${t.tp + t.fp}) · **Recall ${pct(t.recall)}** (${t.tp}/${t.bugs}) · F1 ${pct(t.f1)}`,
     `${t.cases} cases, ${t.findings} findings, ${t.duplicates} duplicate(s) not counted, ${t.cleanCaseFalsePositives} false positive(s) on clean cases.`,
-    ...notes.map((n) => `> ${n}`),
-  ].join("\n");
+  ];
+  const usageScores = scores.filter((s) => s.usage && s.usage.calls > 0);
+  if (usageScores.length > 0) {
+    const n = (v: number | undefined) => formatTokens(v ?? 0);
+    const tokPerTp = (tokens: TokenUsage | null, tp: number) =>
+      tokens && tp > 0 ? formatTokens(Math.round((tokens.in + tokens.out) / tp)) : "—";
+    lines.push(
+      "",
+      "## Usage (tokens)",
+      "",
+      "| case | calls | uncached in | cache read | cache write | out | reasoning | tok/TP |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|"
+    );
+    for (const s of usageScores) {
+      const u = s.usage!;
+      const x = u.tokens;
+      lines.push(
+        `| ${s.id} | ${u.calls} | ${x ? formatTokens(uncachedInput(x)) : "—"} | ${x ? n(x.cacheRead) : "—"} | ` +
+          `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, s.tp)} |`
+      );
+    }
+    const x = t.usage.tokens;
+    lines.push(
+      `| **Total** | ${t.usage.calls} | ${x ? formatTokens(uncachedInput(x)) : "—"} | ${x ? n(x.cacheRead) : "—"} | ` +
+        `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, t.tp)} |`,
+      "",
+      `${t.usage.known}/${t.usage.calls} call(s) reported usage` +
+        (t.usage.known < t.usage.calls ? "; calls that omitted usage are unknown, not zero." : ".")
+    );
+  }
+  lines.push(...notes.map((n) => `> ${n}`));
+  return lines.join("\n");
 }
 
 /** Validate a parsed case.json; throws naming the case and the field. */

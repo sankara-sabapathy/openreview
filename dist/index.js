@@ -45700,6 +45700,80 @@ async function readBodyWithIdleTimeout(res, idleMs, label, windowMs = 60000, min
     const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
     return buf.toString("utf8");
 }
+/** Sum two usage records. Unknown (null) contributes nothing; both unknown
+ * stays unknown. Optional breakdown fields survive only when reported. */
+function addUsage(a, b) {
+    if (!a)
+        return b ? { ...b } : null;
+    if (!b)
+        return { ...a };
+    const out = { in: a.in + b.in, out: a.out + b.out };
+    const cacheRead = (a.cacheRead ?? 0) + (b.cacheRead ?? 0);
+    const cacheWrite = (a.cacheWrite ?? 0) + (b.cacheWrite ?? 0);
+    const reasoning = (a.reasoning ?? 0) + (b.reasoning ?? 0);
+    if (cacheRead > 0)
+        out.cacheRead = cacheRead;
+    if (cacheWrite > 0)
+        out.cacheWrite = cacheWrite;
+    if (reasoning > 0)
+        out.reasoning = reasoning;
+    return out;
+}
+/** Input tokens billed at the ordinary (uncached) rate. `in` includes cache
+ * reads/writes, so subtract them without ever going negative on odd gateways. */
+function uncachedInput(u) {
+    return Math.max(0, u.in - (u.cacheRead ?? 0) - (u.cacheWrite ?? 0));
+}
+function num(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+/** Anthropic's `input_tokens` excludes cache reads and cache writes; total
+ * input is their sum. Returns null when no usage field is present at all. */
+function parseAnthropicUsage(u) {
+    if (!u || typeof u !== "object")
+        return null;
+    const input = num(u.input_tokens);
+    const output = num(u.output_tokens);
+    const cacheRead = num(u.cache_read_input_tokens) ?? 0;
+    const cacheWrite = num(u.cache_creation_input_tokens) ?? 0;
+    const thinking = num(u.output_tokens_details?.thinking_tokens);
+    if (input === undefined && output === undefined && cacheRead === 0 && cacheWrite === 0)
+        return null;
+    const out = { in: (input ?? 0) + cacheRead + cacheWrite, out: output ?? 0 };
+    if (cacheRead > 0)
+        out.cacheRead = cacheRead;
+    if (cacheWrite > 0)
+        out.cacheWrite = cacheWrite;
+    if (thinking !== undefined && thinking > 0)
+        out.reasoning = thinking;
+    return out;
+}
+/** OpenAI-compatible usage. `prompt_tokens` already includes cached input;
+ * `cached_tokens` and `reasoning_tokens` are subsets reported in details.
+ * Also reads DeepSeek-style prompt_cache_hit_tokens when present. */
+function parseOpenAIUsage(u) {
+    if (!u || typeof u !== "object")
+        return null;
+    const prompt = num(u.prompt_tokens);
+    const completion = num(u.completion_tokens);
+    const details = u.prompt_tokens_details ?? {};
+    const cacheRead = num(details.cached_tokens) ?? num(u.prompt_cache_hit_tokens) ?? 0;
+    const cacheWrite = num(details.cache_write_tokens) ?? 0;
+    const reasoning = num(u.completion_tokens_details?.reasoning_tokens) ?? 0;
+    if (prompt === undefined && completion === undefined && cacheRead === 0 && cacheWrite === 0)
+        return null;
+    // A gateway that reports details without prompt_tokens still has a usable
+    // lower bound: cached + written input.
+    const totalIn = prompt ?? cacheRead + cacheWrite;
+    const out = { in: totalIn, out: completion ?? 0 };
+    if (cacheRead > 0)
+        out.cacheRead = cacheRead;
+    if (cacheWrite > 0)
+        out.cacheWrite = cacheWrite;
+    if (reasoning > 0)
+        out.reasoning = reasoning;
+    return out;
+}
 /** An outcome that legitimately votes. */
 function countsAsReview(o) {
     return o === "ok" || o === "no-findings";
@@ -45760,10 +45834,7 @@ async function callAnthropic(opts) {
             .filter((b) => b.type === "text")
             .map((b) => b.text)
             .join("\n");
-        const u = j.usage ?? {};
-        const usage = typeof u.input_tokens === "number" || typeof u.output_tokens === "number"
-            ? { in: u.input_tokens ?? 0, out: u.output_tokens ?? 0 }
-            : null;
+        const usage = parseAnthropicUsage(j.usage);
         return { text: out, usage, shape: `anthropic blocks=${(j.content ?? []).length}` };
     }
     catch (e) {
@@ -45878,10 +45949,7 @@ async function callOpenAICompatible(opts) {
         if (!res.ok)
             throw new Error(`llm ${base} ${res.status}${retryAfterNote(res)}: ${text}`);
         const j = JSON.parse(text);
-        const u = j.usage ?? {};
-        const usage = typeof u.prompt_tokens === "number" || typeof u.completion_tokens === "number"
-            ? { in: u.prompt_tokens ?? 0, out: u.completion_tokens ?? 0 }
-            : null;
+        const usage = parseOpenAIUsage(j.usage);
         return { text: extractAssistantText(j), usage, shape: describeResponseShape(j) };
     }
     catch (e) {
@@ -46111,8 +46179,7 @@ async function runAgent(opts) {
     // billed — overwriting with only the last attempt's usage hid real cost.
     // Empty-content attempts keep their usage here even though they contribute
     // no answer: the tokens were spent all the same.
-    const spent = { in: 0, out: 0 };
-    let spentAny = false;
+    let spent = null;
     let lastError = "";
     // An empty-but-successful response is usually deterministic (the model keeps
     // answering in a field we don't read), so a third attempt just triples the
@@ -46164,11 +46231,8 @@ async function runAgent(opts) {
                 });
             }
             raw = out.text;
-            if (out.usage) {
-                spent.in += out.usage.in;
-                spent.out += out.usage.out;
-                spentAny = true;
-            }
+            if (out.usage)
+                spent = addUsage(spent, out.usage);
             lastShape = out.shape;
             if (raw && raw.trim())
                 break; // success
@@ -46209,7 +46273,7 @@ async function runAgent(opts) {
     }
     const seconds = (Date.now() - started) / 1000;
     const endedAt = Date.now();
-    const usage = spentAny ? { ...spent } : null;
+    const usage = spent;
     const usageStr = usage
         ? `, ${formatTokens(usage.in)} in / ${formatTokens(usage.out)} out` +
             (usage.out > 0 && seconds > 0 ? `, ${(usage.out / seconds).toFixed(1)} tok/s` : "")
@@ -46225,7 +46289,7 @@ async function runAgent(opts) {
         // undiagnosable from the outside without this. The spend rides along on
         // the error so the footer can still account for it (issue #52).
         throw new AgentFailedError(`Agent ${opts.agentName} failed after ${attemptsMade} attempt(s): ${lastError || "run budget exhausted"}` +
-            (lastShape ? ` [response ${lastShape}]` : ""), attemptsMade, spentAny ? { ...spent } : null, seconds, startedAt, endedAt, lastError);
+            (lastShape ? ` [response ${lastShape}]` : ""), attemptsMade, spent, seconds, startedAt, endedAt, lastError);
     }
     const parsed = extractReviewJson(raw);
     if (!parsed) {
@@ -46275,10 +46339,8 @@ async function runAgent(opts) {
 class ChainFailedError extends AgentFailedError {
     legs;
     constructor(message, legs, lastError) {
-        const known = legs.filter((l) => l.usage);
-        super(message, legs.reduce((n, l) => n + l.attempts, 0), known.length
-            ? { in: known.reduce((n, l) => n + l.usage.in, 0), out: known.reduce((n, l) => n + l.usage.out, 0) }
-            : null, legs.reduce((n, l) => n + l.seconds, 0), legs[0]?.startedAt ?? Date.now(), legs[legs.length - 1]?.endedAt ?? Date.now(), lastError);
+        const total = legs.reduce((acc, l) => addUsage(acc, l.usage), null);
+        super(message, legs.reduce((n, l) => n + l.attempts, 0), total, legs.reduce((n, l) => n + l.seconds, 0), legs[0]?.startedAt ?? Date.now(), legs[legs.length - 1]?.endedAt ?? Date.now(), lastError);
         this.legs = legs;
         this.name = "ChainFailedError";
     }
@@ -46370,8 +46432,7 @@ async function runTextAgent(opts) {
     const maxAttempts = 1 + Math.min(Math.max(opts.provider.retries ?? 2, 0), 5);
     const perAttempt = (opts.provider.timeout_s ?? 420) * 1000;
     const maxTokens = opts.maxTokens ?? 1000;
-    const spent = { in: 0, out: 0 };
-    let spentAny = false;
+    let spent = null;
     let raw = "";
     let lastError = "";
     let attemptsMade = 0;
@@ -46399,11 +46460,8 @@ async function runTextAgent(opts) {
                     jsonMode: false, extraBody: rp.extraBody, timeoutMs, maxTokens,
                 });
             raw = out.text;
-            if (out.usage) {
-                spent.in += out.usage.in;
-                spent.out += out.usage.out;
-                spentAny = true;
-            }
+            if (out.usage)
+                spent = addUsage(spent, out.usage);
             if (raw && raw.trim())
                 break;
             lastError = `empty content from ${opts.provider.model}`;
@@ -46428,7 +46486,7 @@ async function runTextAgent(opts) {
     }
     const seconds = (Date.now() - started) / 1000;
     const endedAt = Date.now();
-    const usage = spentAny ? { ...spent } : null;
+    const usage = spent;
     if (!raw.trim()) {
         throw new AgentFailedError(`Agent ${opts.agentName} failed after ${attemptsMade} attempt(s): ${lastError || "run budget exhausted"}`, attemptsMade, usage, seconds, started, endedAt, lastError);
     }
@@ -48704,14 +48762,21 @@ function localHeadSha() {
  * model with wall-clock throughput; agents line shows each agent's own spend
  * so retried and failed attempts stay visible instead of vanishing.
  * Unknown usage (provider omitted it) renders as ?/?, never 0/0.
+ * Cache and reasoning breakdowns appear only when a provider reported them,
+ * so existing no-cache footers are unchanged.
  */
 function summarizeUsage(records) {
     const byModel = new Map();
     for (const u of records) {
-        const e = byModel.get(u.model) ?? { In: 0, Out: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt };
+        const e = byModel.get(u.model) ?? {
+            In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt,
+        };
         if (u.usage) {
             e.In += u.usage.in;
             e.Out += u.usage.out;
+            e.cacheRead += u.usage.cacheRead ?? 0;
+            e.cacheWrite += u.usage.cacheWrite ?? 0;
+            e.reasoning += u.usage.reasoning ?? 0;
             e.known = true;
         }
         else {
@@ -48732,8 +48797,14 @@ function summarizeUsage(records) {
         // No pace badge on sub-second windows: a 1ms floor turns any output
         // into an absurd rate (dogfood on #72). Fast runs just show totals.
         const elapsed = (e.end - e.start) / 1000;
+        const cache = e.cacheRead > 0 || e.cacheWrite > 0
+            ? ` · cache ${formatTokens(e.cacheRead)} read/${formatTokens(e.cacheWrite)} write`
+            : "";
+        const reasoning = e.reasoning > 0 ? ` · reasoning ${formatTokens(e.reasoning)}` : "";
         return (`${m} ${formatTokens(e.In)}/${formatTokens(e.Out)}${partial}` +
-            (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : ""));
+            (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : "") +
+            cache +
+            reasoning);
     })
         .join(" · ");
     const agentsLine = records
@@ -49233,7 +49304,7 @@ async function run() {
                     const now = Date.now();
                     return {
                         findings: [],
-                        usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
+                        usage: failed?.usageTotal ?? null,
                         seconds: failed?.seconds ?? 0,
                         attempts: failed?.attempts ?? 1,
                         startedAt: failed?.startedAt ?? now,
@@ -49272,12 +49343,7 @@ async function run() {
                 const mergeResults = (parts) => {
                     const first = parts[0];
                     const last = parts[parts.length - 1];
-                    const usages = parts
-                        .map((part) => part.usage)
-                        .filter((u) => u !== null);
-                    const usage = usages.length === 0
-                        ? null
-                        : usages.reduce((sum, u) => ({ in: sum.in + u.in, out: sum.out + u.out }), { in: 0, out: 0 });
+                    const usage = parts.reduce((sum, part) => addUsage(sum, part.usage), null);
                     const outcome = parts.some((part) => part.outcome === "ok")
                         ? "ok"
                         : parts.some((part) => part.outcome === "no-findings")

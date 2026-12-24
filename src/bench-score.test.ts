@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findingMatchesBug, scoreCase, totals, parseCase, type BenchCase, type ExpectedBug } from "./bench-score.js";
+import { findingMatchesBug, scoreCase, totals, parseCase, mergeCaseUsage, renderReport, type BenchCase, type ExpectedBug } from "./bench-score.js";
 import { splitDiff, parseHunkRanges } from "./reviewer.js";
 
 const bug = (over: Partial<ExpectedBug> = {}): ExpectedBug => ({
@@ -101,6 +101,40 @@ describe("totals", () => {
     assert.equal(t.recall, 0.5);
     assert.equal(t.f1, 0.5);
     assert.equal(t.cleanCaseFalsePositives, 1);
+  });
+});
+
+describe("benchmark usage reporting", () => {
+  it("aggregates usage and renders per-case tokens plus total tokens per matched bug", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [bug()] };
+    const s = scoreCase(c, [f(11)], opts);
+    s.usage = { calls: 2, known: 2, tokens: { in: 1000, out: 100, cacheRead: 400, cacheWrite: 100, reasoning: 20 } };
+    const t = totals([s]);
+    assert.deepEqual(t.usage, s.usage);
+    const report = renderReport([s], t);
+    assert.match(report, /## Usage \(tokens\)/);
+    // uncached = 1000 - 400 - 100 = 500; total = 1100; one TP -> 1.1k tok/TP.
+    assert.match(report, /\| c \| 2 \| 500 \| 400 \| 100 \| 100 \| 20 \| 1\.1k \|/);
+    assert.match(report, /\*\*Total\*\* \| 2 \| 500 \| 400 \| 100 \| 100 \| 20 \| 1\.1k \|/);
+    assert.match(report, /2\/2 call\(s\) reported usage\./);
+  });
+
+  it("does not treat an omitted-usage call as zero or hide it", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [] };
+    const s = scoreCase(c, [], opts);
+    s.usage = { calls: 2, known: 1, tokens: { in: 100, out: 10 } };
+    const report = renderReport([s], totals([s]));
+    assert.match(report, /\| c \| 2 \| 100 \| 0 \| 0 \| 10 \| 0 \| — \|/);
+    assert.match(report, /1\/2 call\(s\) reported usage; calls that omitted usage are unknown, not zero\./);
+    assert.deepEqual(mergeCaseUsage([s.usage, { calls: 1, known: 0, tokens: null }]), {
+      calls: 3, known: 1, tokens: { in: 100, out: 10 },
+    });
+  });
+
+  it("omits the usage section for old runs with no usage data", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [] };
+    const report = renderReport([scoreCase(c, [], opts)], totals([scoreCase(c, [], opts)]));
+    assert.ok(!report.includes("Usage (tokens)"));
   });
 });
 

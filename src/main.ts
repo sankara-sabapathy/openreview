@@ -20,6 +20,8 @@ import {
   runTextAgentWithFallback,
   type Finding,
   type AgentOutcome,
+  type Usage,
+  addUsage,
 } from "./providers.js";
 import {
   matchesAny, filterIgnored, dedupeFindings, applySuppression, combineVerdicts, combineBallots,
@@ -277,7 +279,7 @@ export type AgentSpend = {
   agent: string;
   model: string;
   /** Null when the provider omitted usage: unknown spend, never zero. */
-  usage: { in: number; out: number } | null;
+  usage: Usage;
   seconds: number;
   attempts: number;
   startedAt: number;
@@ -289,14 +291,24 @@ export type AgentSpend = {
  * model with wall-clock throughput; agents line shows each agent's own spend
  * so retried and failed attempts stay visible instead of vanishing.
  * Unknown usage (provider omitted it) renders as ?/?, never 0/0.
+ * Cache and reasoning breakdowns appear only when a provider reported them,
+ * so existing no-cache footers are unchanged.
  */
 export function summarizeUsage(records: AgentSpend[]): { modelsLine: string; agentsLine: string } {
-  const byModel = new Map<string, { In: number; Out: number; known: boolean; unknown: boolean; start: number; end: number }>();
+  const byModel = new Map<
+    string,
+    { In: number; Out: number; cacheRead: number; cacheWrite: number; reasoning: number; known: boolean; unknown: boolean; start: number; end: number }
+  >();
   for (const u of records) {
-    const e = byModel.get(u.model) ?? { In: 0, Out: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt };
+    const e = byModel.get(u.model) ?? {
+      In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt,
+    };
     if (u.usage) {
       e.In += u.usage.in;
       e.Out += u.usage.out;
+      e.cacheRead += u.usage.cacheRead ?? 0;
+      e.cacheWrite += u.usage.cacheWrite ?? 0;
+      e.reasoning += u.usage.reasoning ?? 0;
       e.known = true;
     } else {
       e.unknown = true;
@@ -315,9 +327,15 @@ export function summarizeUsage(records: AgentSpend[]): { modelsLine: string; age
       // No pace badge on sub-second windows: a 1ms floor turns any output
       // into an absurd rate (dogfood on #72). Fast runs just show totals.
       const elapsed = (e.end - e.start) / 1000;
+      const cache = e.cacheRead > 0 || e.cacheWrite > 0
+        ? ` · cache ${formatTokens(e.cacheRead)} read/${formatTokens(e.cacheWrite)} write`
+        : "";
+      const reasoning = e.reasoning > 0 ? ` · reasoning ${formatTokens(e.reasoning)}` : "";
       return (
         `${m} ${formatTokens(e.In)}/${formatTokens(e.Out)}${partial}` +
-        (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : "")
+        (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : "") +
+        cache +
+        reasoning
       );
     })
     .join(" · ");
@@ -868,7 +886,7 @@ export async function run(): Promise<void> {
       }, repoIndex);
       type TaskResult = {
         findings: Finding[];
-        usage: { in: number; out: number } | null;
+        usage: Usage;
         seconds: number;
         attempts: number;
         startedAt: number;
@@ -935,7 +953,7 @@ export async function run(): Promise<void> {
           const now = Date.now();
           return {
             findings: [] as Finding[],
-            usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
+            usage: failed?.usageTotal ?? null,
             seconds: failed?.seconds ?? 0,
             attempts: failed?.attempts ?? 1,
             startedAt: failed?.startedAt ?? now,
@@ -971,13 +989,7 @@ export async function run(): Promise<void> {
         const mergeResults = (parts: TaskResult[]): TaskResult => {
           const first = parts[0];
           const last = parts[parts.length - 1];
-          const usages = parts
-            .map((part) => part.usage)
-            .filter((u): u is { in: number; out: number } => u !== null);
-          const usage =
-            usages.length === 0
-              ? null
-              : usages.reduce((sum, u) => ({ in: sum.in + u.in, out: sum.out + u.out }), { in: 0, out: 0 });
+          const usage = parts.reduce<Usage>((sum, part) => addUsage(sum, part.usage), null);
           const outcome: AgentOutcome = parts.some((part) => part.outcome === "ok")
             ? "ok"
             : parts.some((part) => part.outcome === "no-findings")

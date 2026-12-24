@@ -20,6 +20,10 @@ import {
   SUGGESTION_CAP,
   extractReviewJson,
   resolveProvider,
+  parseAnthropicUsage,
+  parseOpenAIUsage,
+  addUsage,
+  uncachedInput,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { hasNestedQuantifier } from "./config.js";
@@ -529,6 +533,47 @@ describe("describeResponseShape (diagnostics)", () => {
   });
 });
 
+describe("normalized usage (benchmark cost accounting)", () => {
+  it("Anthropic input is uncached + cache read + cache write", () => {
+    assert.deepEqual(
+      parseAnthropicUsage({ input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 200, output_tokens: 50 }),
+      { in: 1200, out: 50, cacheRead: 900, cacheWrite: 200 }
+    );
+    assert.deepEqual(parseAnthropicUsage({ input_tokens: 10, output_tokens: 5 }), { in: 10, out: 5 });
+    assert.equal(parseAnthropicUsage({}), null);
+    assert.equal(parseAnthropicUsage(undefined), null);
+  });
+
+  it("OpenAI keeps cached input and reasoning as breakdowns, not extra totals", () => {
+    assert.deepEqual(
+      parseOpenAIUsage({
+        prompt_tokens: 1200,
+        completion_tokens: 60,
+        prompt_tokens_details: { cached_tokens: 1000, cache_write_tokens: 100 },
+        completion_tokens_details: { reasoning_tokens: 30 },
+      }),
+      { in: 1200, out: 60, cacheRead: 1000, cacheWrite: 100, reasoning: 30 }
+    );
+    assert.deepEqual(parseOpenAIUsage({ prompt_tokens: 100, completion_tokens: 20 }), { in: 100, out: 20 });
+    // DeepSeek-style cache-hit fields are understood too.
+    assert.deepEqual(parseOpenAIUsage({ prompt_tokens: 500, completion_tokens: 10, prompt_cache_hit_tokens: 300 }), {
+      in: 500, out: 10, cacheRead: 300,
+    });
+    assert.equal(parseOpenAIUsage({}), null);
+  });
+
+  it("addUsage sums breakdowns and uncachedInput subtracts them", () => {
+    const a = { in: 1000, out: 100, cacheRead: 600, cacheWrite: 100, reasoning: 20 };
+    const b = { in: 500, out: 50, cacheRead: 200, cacheWrite: 50, reasoning: 10 };
+    const sum = addUsage(a, b)!;
+    assert.deepEqual(sum, { in: 1500, out: 150, cacheRead: 800, cacheWrite: 150, reasoning: 30 });
+    assert.equal(uncachedInput(sum), 550);
+    assert.equal(addUsage(null, null), null);
+    assert.deepEqual(addUsage(null, a), a);
+    assert.deepEqual(addUsage(a, null), a);
+  });
+});
+
 describe("usage accounting (issue #52)", () => {
   const cfg = parseConfig({
     version: 1,
@@ -578,6 +623,26 @@ describe("usage accounting (issue #52)", () => {
     assert.deepEqual(r.usage, { in: 8100, out: 2050 });
     assert.equal(r.outcome, "no-findings");
     assert.ok(r.endedAt >= r.startedAt);
+  });
+
+  it("keeps cache and reasoning breakdowns across attempts", async () => {
+    let n = 0;
+    const r = await withFetch(async () => {
+      n++;
+      return n === 1
+        ? chat("", {
+            prompt_tokens: 1000, completion_tokens: 100,
+            prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 100 },
+            completion_tokens_details: { reasoning_tokens: 40 },
+          })
+        : chat('{"findings":[]}', {
+            prompt_tokens: 500, completion_tokens: 50,
+            prompt_tokens_details: { cached_tokens: 300 },
+            completion_tokens_details: { reasoning_tokens: 10 },
+          });
+    }, () => runAgent(base));
+    assert.equal(r.attempts, 2);
+    assert.deepEqual(r.usage, { in: 1500, out: 150, cacheRead: 900, cacheWrite: 100, reasoning: 50 });
   });
 
   it("a total failure carries its spend on the error", async () => {

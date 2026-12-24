@@ -196,6 +196,18 @@ describe("summarizeUsage (issue #52)", () => {
     assert.equal(modelsLine, "m 1.0k/500+ 50t/s");
     assert.ok(agentsLine.includes("b ?/?"));
   });
+
+  it("shows cache and reasoning breakdowns only when providers report them", () => {
+    const { modelsLine, agentsLine } = summarizeUsage([
+      {
+        agent: "a", model: "m",
+        usage: { in: 1000, out: 200, cacheRead: 600, cacheWrite: 100, reasoning: 50 },
+        seconds: 10, attempts: 1, startedAt: 0, endedAt: 10000,
+      },
+    ]);
+    assert.equal(modelsLine, "m 1.0k/200 20t/s · cache 600 read/100 write · reasoning 50");
+    assert.equal(agentsLine, "a 1.0k/200 · 20t/s · 10s · 1 attempt");
+  });
 });
 
 describe("selectInlineFindings (issue #53)", () => {
