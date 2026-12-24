@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findingMatchesBug, scoreCase, totals, parseCase, mergeCaseUsage, renderReport, type BenchCase, type ExpectedBug } from "./bench-score.js";
+import { findingMatchesBug, scoreCase, totals, parseCase, mergeCaseUsage, renderReport, compareReport, type BenchCase, type ExpectedBug } from "./bench-score.js";
 import { splitDiff, parseHunkRanges } from "./reviewer.js";
 
 const bug = (over: Partial<ExpectedBug> = {}): ExpectedBug => ({
@@ -135,6 +135,62 @@ describe("benchmark usage reporting", () => {
     const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [] };
     const report = renderReport([scoreCase(c, [], opts)], totals([scoreCase(c, [], opts)]));
     assert.ok(!report.includes("Usage (tokens)"));
+  });
+});
+
+describe("benchmark latency and comparison", () => {
+  it("summarizes wall time percentiles and renders a latency section", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [bug()] };
+    const a = scoreCase(c, [f(11)], opts);
+    a.id = "a";
+    a.latency = { wallSeconds: 10, calls: 2, slowestCallSeconds: 7 };
+    a.usage = { calls: 2, known: 2, tokens: { in: 1000, out: 100 } };
+    const b = scoreCase(c, [], opts);
+    b.id = "b";
+    b.latency = { wallSeconds: 30, calls: 3, slowestCallSeconds: 25 };
+    const d = scoreCase(c, [], opts);
+    d.id = "d";
+    d.latency = { wallSeconds: 20, calls: 1, slowestCallSeconds: 19 };
+    const t = totals([a, b, d]);
+    assert.deepEqual(t.latency, {
+      calls: 6,
+      timedCases: 3,
+      totalWallSeconds: 60,
+      p50WallSeconds: 20,
+      p95WallSeconds: 30,
+      slowestCase: "b",
+      slowestCaseSeconds: 30,
+    });
+    const report = renderReport([a, b, d], t);
+    assert.match(report, /## Latency/);
+    assert.match(report, /\| a \| 10\.0s \| 2 \| 7\.0s \|/);
+    assert.match(report, /total wall 60\.0s · p50 20\.0s · p95 30\.0s · slowest b \(30\.0s\)/);
+  });
+
+  it("omits latency for old replay runs without timings", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [] };
+    const s = scoreCase(c, [], opts);
+    const report = renderReport([s], totals([s]));
+    assert.ok(!report.includes("## Latency"));
+  });
+
+  it("compares baseline and current runs with metric and per-case deltas", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [bug()] };
+    const base = scoreCase(c, [f(11), f(50)], opts);
+    base.usage = { calls: 2, known: 2, tokens: { in: 1000, out: 100, cacheRead: 100 } };
+    base.latency = { wallSeconds: 20, calls: 2, slowestCallSeconds: 12 };
+    const curr = scoreCase(c, [f(11)], opts);
+    curr.usage = { calls: 2, known: 2, tokens: { in: 800, out: 80, cacheRead: 500 } };
+    curr.latency = { wallSeconds: 8, calls: 2, slowestCallSeconds: 5 };
+    const report = compareReport(
+      { label: "base.json", scores: [base], totals: totals([base]) },
+      { label: "curr.json", scores: [curr], totals: totals([curr]) }
+    );
+    assert.match(report, /Baseline: \*\*base\.json\*\* · Current: \*\*curr\.json\*\*/);
+    assert.match(report, /\| FP \| 1 \| 0 \| -1 \|/);
+    assert.match(report, /\| Tokens \| 1\.1k \| 880 \| -220 \|/);
+    assert.match(report, /\| p95 wall \| 20\.0s \| 8\.0s \| -12\.0s \|/);
+    assert.match(report, /\| c \| 1 → 1 \| 1 → 0 \| 1\.1k → 880 \| 20\.0s → 8\.0s \|/);
   });
 });
 

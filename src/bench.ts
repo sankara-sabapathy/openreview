@@ -42,7 +42,7 @@ import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./an
 import { collectFindingEvidence } from "./tools.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 import {
-  parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
+  parseCase, scoreCase, totals, renderReport, compareReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
 } from "./bench-score.js";
 
@@ -60,7 +60,7 @@ type AgentRecord = {
   usage: Usage;
   error?: string;
 };
-type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[]; usage: Usage };
+type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[]; usage: Usage; wallSeconds?: number };
 type RunFile = { config: string; startedAt: string; cases: CaseRun[] };
 
 async function loadCases(dir: string, only: string[]): Promise<{ c: BenchCase; dir: string }[]> {
@@ -92,6 +92,7 @@ type BenchTask = {
 };
 
 async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string, sessionId: string): Promise<CaseRun> {
+  const caseStartedAt = Date.now();
   const diff = await readFile(join(caseDir, "patch.diff"), "utf8");
   const parsed = splitDiff(diff);
   const ignore = config.defaults.ignore ?? [];
@@ -304,11 +305,16 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
   const ok = agents.filter((a) => a.outcome === "ok" || a.outcome === "no-findings").length;
   const usage = agents.reduce<Usage>((sum, a) => addUsage(sum, a.usage), null);
   const tokens = usage ? `${usage.in}/${usage.out}` : "?/?";
-  console.error(`${id}: ${findings.length} finding(s), ${ok}/${agents.length} agent(s) reviewed, tokens ${tokens}`);
-  return { id, findings, agents, usage };
+  const wallSeconds = (Date.now() - caseStartedAt) / 1000;
+  console.error(`${id}: ${findings.length} finding(s), ${ok}/${agents.length} agent(s) reviewed, tokens ${tokens}, wall ${wallSeconds.toFixed(1)}s`);
+  return { id, findings, agents, usage, wallSeconds };
 }
 
-function score(run: RunFile, cases: BenchCase[], opts: ScoreOptions): { report: string; incomplete: string[] } {
+function score(
+  run: RunFile,
+  cases: BenchCase[],
+  opts: ScoreOptions
+): { report: string; incomplete: string[]; scores: CaseScore[]; totals: ReturnType<typeof totals> } {
   const byId = new Map(run.cases.map((r) => [r.id, r]));
   const scores: CaseScore[] = [];
   const incomplete: string[] = [];
@@ -324,6 +330,14 @@ function score(run: RunFile, cases: BenchCase[], opts: ScoreOptions): { report: 
     const tokens = usages.reduce<Usage>((sum, u) => addUsage(sum, u), null);
     const usage: CaseUsage = { calls: r.agents.length, known: usages.filter((u) => u !== null).length, tokens };
     sc.usage = usage;
+    const callTimes = r.agents
+      .map((a) => (a as AgentRecord).seconds)
+      .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
+    sc.latency = {
+      wallSeconds: typeof r.wallSeconds === "number" && Number.isFinite(r.wallSeconds) ? r.wallSeconds : null,
+      calls: r.agents.length,
+      slowestCallSeconds: callTimes.length > 0 ? Math.max(...callTimes) : null,
+    };
     scores.push(sc);
   }
   const t = totals(scores);
@@ -333,7 +347,7 @@ function score(run: RunFile, cases: BenchCase[], opts: ScoreOptions): { report: 
   ];
   const fpDetail = scores.flatMap((s) => s.falsePositives.map((f) => `- \`${s.id}\` ${f.file}:${f.line ?? "?"} [${f.severity}] ${f.comment.replace(/\s+/g, " ").slice(0, 160)}`));
   const report = renderReport(scores, t, notes) + (fpDetail.length ? `\n\n<details><summary>False positives</summary>\n\n${fpDetail.join("\n")}\n</details>` : "");
-  return { report, incomplete };
+  return { report, incomplete, scores, totals: t };
 }
 
 async function main() {
@@ -345,6 +359,7 @@ async function main() {
       out: { type: "string" },
       report: { type: "string" },
       replay: { type: "string" },
+      compare: { type: "string" },
       "min-severity": { type: "string", default: DEFAULT_SCORE_OPTIONS.minSeverity },
       tolerance: { type: "string", default: String(DEFAULT_SCORE_OPTIONS.tolerance) },
     },
@@ -374,7 +389,18 @@ async function main() {
       throw new Error(`No agent reviewed any case (${skipped.join(", ") || "no agents ran"}). Set the env var each provider's key_from names.`);
     }
   }
-  const { report } = score(run, cases.map((x) => x.c), { minSeverity, tolerance });
+  const scored = score(run, cases.map((x) => x.c), { minSeverity, tolerance });
+  let report = scored.report;
+  if (values.compare) {
+    const baseRun = JSON.parse(await readFile(values.compare, "utf8")) as RunFile;
+    const base = score(baseRun, cases.map((x) => x.c), { minSeverity, tolerance });
+    report +=
+      "\n\n" +
+      compareReport(
+        { label: values.compare, scores: base.scores, totals: base.totals },
+        { label: values.replay ?? values.out ?? values.config ?? "current", scores: scored.scores, totals: scored.totals }
+      );
+  }
   if (values.report) await writeFile(values.report, report + "\n");
   console.log(report);
 }
