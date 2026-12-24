@@ -25,6 +25,9 @@ import {
   addUsage,
   uncachedInput,
   cacheGroupKey,
+  createTokenBudget,
+  estimateTokens,
+  runAgentWithFallback,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { hasNestedQuantifier } from "./config.js";
@@ -548,6 +551,134 @@ describe("prompt-cache layout (M3)", () => {
       cacheGroupKey({ ...p, extra_body: { reasoning_effort: "none" } }, keys, {} as any, "s"),
       cacheGroupKey({ ...p, extra_body: { reasoning_effort: "low" } }, keys, {} as any, "s")
     );
+  });
+});
+
+describe("token budgets and output discipline (M4)", () => {
+  const cfg = parseConfig({
+    version: 1,
+    providers: {
+      oai: {
+        model: "m", kind: "openai", base_url: "http://127.0.0.1:1/v1", retries: 0,
+        extra_body: { max_tokens: 64000 },
+      },
+      fb: {
+        model: "first", kind: "openai", base_url: "http://127.0.0.1:1/v1", retries: 0,
+        fallback_models: ["second"],
+      },
+    },
+    reviews: [{ id: "r", main: { provider: "oai", instructions: "i" } }],
+  });
+  const keys = { anthropicApiKey: "", openaiApiKey: "k", opencodeApiKey: "", opencodeBaseUrl: "", githubToken: "" };
+  const base = {
+    agentName: "a", providerName: "oai", provider: cfg.providers.oai, instructions: "i",
+    diff: "d", contextBlock: "<context>c</context>", lang: "en", keys, maxDiffChars: 1000, sessionId: "s",
+  };
+  const chat = (content: string, usage: any = { prompt_tokens: 10, completion_tokens: 5 }) =>
+    new Response(JSON.stringify({ choices: [{ message: { content } }], usage }));
+  const withFetch = async <T>(impl: (url: any, init: any) => Promise<Response>, fn: () => Promise<T>): Promise<T> => {
+    const real = globalThis.fetch;
+    globalThis.fetch = impl as any;
+    try {
+      return await fn();
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+
+  it("helpers: 0 disables, positive creates a ledger, estimation is conservative", () => {
+    assert.equal(createTokenBudget(0), undefined);
+    assert.equal(createTokenBudget(undefined), undefined);
+    assert.deepEqual(createTokenBudget(100), { limit: 100, spent: 0, reserved: 0 });
+    assert.equal(estimateTokens("abcdef"), 2);
+    assert.equal(estimateTokens(""), 1);
+  });
+
+  it("max_output_tokens clamps extra_body.max_tokens in the request", async () => {
+    let body: any;
+    await withFetch(async (_u, init) => {
+      body = JSON.parse(init.body);
+      return chat('{"findings":[]}');
+    }, () => runAgent({ ...base, maxOutputTokens: 5000 }));
+    assert.equal(body.max_tokens, 5000, "64k extra_body ceiling must be clamped to 5k");
+  });
+
+  it("a tiny remaining budget clamps the call's output ceiling", async () => {
+    let body: any;
+    const budget = createTokenBudget(1200)!;
+    await withFetch(async (_u, init) => {
+      body = JSON.parse(init.body);
+      return chat('{"findings":[]}', { prompt_tokens: 100, completion_tokens: 10 });
+    }, () => runAgent({ ...base, runBudget: budget }));
+    assert.ok(body.max_tokens > 0 && body.max_tokens < 2000, `expected clamped max_tokens, got ${body.max_tokens}`);
+    assert.equal(budget.spent, 110);
+    assert.equal(budget.reserved, 0);
+  });
+
+  it("stops before a second call once the budget cannot fit estimated input", async () => {
+    let calls = 0;
+    const budget = createTokenBudget(2700)!;
+    const first = await withFetch(async () => {
+      calls++;
+      return chat('{"findings":[]}', { prompt_tokens: 2500, completion_tokens: 100 });
+    }, () => runAgent({ ...base, runBudget: budget }));
+    assert.equal(first.outcome, "no-findings");
+    assert.equal(budget.spent, 2600);
+    const second = await withFetch(async () => {
+      calls++;
+      return chat('{"findings":[]}');
+    }, () => runAgent({ ...base, runBudget: budget }));
+    assert.equal(calls, 1, "no provider call after the budget is reached");
+    assert.equal(second.outcome, "budget-exhausted");
+    assert.equal(second.attempts, 0);
+  });
+
+  it("counts every retry attempt against the budget", async () => {
+    let n = 0;
+    const budget = createTokenBudget(50000)!;
+    const r = await withFetch(async () => {
+      n++;
+      return n === 1
+        ? chat("", { prompt_tokens: 600, completion_tokens: 50 })
+        : chat('{"findings":[]}', { prompt_tokens: 100, completion_tokens: 10 });
+    }, () => runAgent({ ...base, provider: { ...cfg.providers.oai, retries: 1 }, runBudget: budget }));
+    assert.equal(r.attempts, 2);
+    assert.equal(budget.spent, 760, "650 from the empty attempt + 110 from the success");
+    assert.equal(budget.reserved, 0);
+  });
+
+  it("unknown usage is still charged an estimate so budgets cannot be bypassed", async () => {
+    const budget = createTokenBudget(50000)!;
+    await withFetch(async () => chat('{"findings":[]}', {}), () => runAgent({ ...base, runBudget: budget }));
+    assert.ok(budget.spent > 0, "unknown usage must consume budget");
+    assert.equal(budget.reserved, 0);
+  });
+
+  it("fallback legs share the same budget ledger", async () => {
+    const budget = createTokenBudget(50000)!;
+    let calls = 0;
+    const r = await withFetch(async () => {
+      calls++;
+      if (calls === 1) return new Response("upstream unavailable", { status: 502 });
+      return chat('{"findings":[]}', { prompt_tokens: 200, completion_tokens: 20 });
+    }, () => runAgentWithFallback({ ...base, providerName: "fb", provider: cfg.providers.fb, runBudget: budget }));
+    assert.equal(r.model, "second");
+    assert.equal(calls, 2);
+    assert.ok(budget.spent >= 220, "failed first leg estimate + second leg actual must be charged");
+    assert.equal(budget.reserved, 0);
+  });
+
+  it("runTextAgent refuses to start when the token budget is already too small", async () => {
+    let calls = 0;
+    const r = await withFetch(async () => {
+      calls++;
+      return chat("answer");
+    }, () => runTextAgent({
+      agentName: "ask", providerName: "oai", provider: cfg.providers.oai,
+      system: "s", user: "u", keys, sessionId: "s", runBudget: createTokenBudget(1),
+    }));
+    assert.equal(calls, 0);
+    assert.equal(r.outcome, "budget-exhausted");
   });
 });
 

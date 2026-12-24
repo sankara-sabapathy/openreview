@@ -583,6 +583,14 @@ export const OpenReviewConfig = z.object({
       // agent call starts and remaining agents report `budget-exhausted`.
       // Worst case was reviews x agents x (1+retries) x timeout_s (~42 min).
       max_runtime_s: z.number().int().min(30).max(14400).default(1200),
+      // Token/spend budgets (M4). 0 disables the run/agent cap. The run ledger
+      // accumulates actual and estimated tokens across attempts and fallback
+      // legs; no call starts once its estimated input no longer fits.
+      max_tokens_per_run: z.number().int().nonnegative().default(1_000_000),
+      max_tokens_per_agent: z.number().int().nonnegative().default(250_000),
+      // Hard ceiling per provider call (reviewer default 2000, synthesizer
+      // 4000, extra_body.max_tokens can lower it but not exceed this).
+      max_output_tokens: z.number().int().min(64).default(16000),
       // Max agents in flight per review. Unbounded fan-out rate-limits small
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),

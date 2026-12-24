@@ -18,6 +18,9 @@ defaults:
   max_diff_chars: 80000
   max_diff_batches: 3 # batches of max_diff_chars per agent on big PRs; more = more coverage and tokens
   max_runtime_s: 1200 # wall-clock budget for the whole run (30-14400)
+  max_tokens_per_run: 1000000 # total tokens per run across attempts/fallback legs (0 disables)
+  max_tokens_per_agent: 250000 # tokens per agent across batches/attempts (0 disables)
+  max_output_tokens: 16000 # hard per-call output ceiling; clamps extra_body.max_tokens
   max_concurrency: 4 # agents in flight per review (1-32)
 
 providers:

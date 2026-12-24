@@ -28,6 +28,11 @@ defaults:
   # new agent call starts and the rest report `budget-exhausted` instead of
   # voting. Worst case used to be reviews x agents x (1+retries) x timeout_s.
   max_runtime_s: 1800
+  # Token budgets (0 disables run/agent cap). Defaults are 1M run / 250k per
+  # agent; max_output_tokens is the hard per-call ceiling (default 16000).
+  max_tokens_per_run: 1000000
+  max_tokens_per_agent: 250000
+  max_output_tokens: 64000 # self-review fallback reasoning needs the larger ceiling (64k model cap)
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4

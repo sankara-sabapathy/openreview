@@ -27,6 +27,7 @@ import {
   AgentFailedError,
   addUsage,
   cacheGroupKey,
+  createTokenBudget,
   type Finding,
   type AgentOutcome,
   type Usage,
@@ -94,6 +95,10 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
   const repoIndex = buildRepoIndex(repoRoot, ignore);
   const keys = resolveKeysFromEnv(process.env as any);
   const deadlineAt = Date.now() + (config.defaults.max_runtime_s ?? 1200) * 1000;
+  // Fresh ledgers per benchmark case: each case is an independent review run.
+  const runBudget = createTokenBudget(config.defaults.max_tokens_per_run);
+  const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
+  const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
   const findings: Finding[] = [];
   const agents: AgentRecord[] = [];
   for (const review of config.reviews) {
@@ -126,6 +131,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
     const makeTask = (a: { name: string; provider: string; instructions: string }, isMain: boolean, subFlags = { diff: false, context: false }) => {
       const provider = providerFor(a);
+      const agentBudget = createTokenBudget(maxTokensPerAgent);
       return async (priorFindings?: string): Promise<BenchTask> => {
         const t0 = Date.now();
         const flags = isMain
@@ -139,6 +145,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             contextBlock: priorFindings !== undefined ? undefined : contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
             cacheDiff: flags.diff, cacheContext: flags.context,
+            runBudget, agentBudget, maxOutputTokens,
           });
           return {
             findings: r.findings, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
