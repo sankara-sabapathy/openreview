@@ -36,7 +36,7 @@ requires for routing/prompt-caching. Only `chat/completions`-listed models work
 | Model ID | Monthly included usage |
 |---|---|
 | `cat-jam-free`, `space-bunny-free`, `longcat-2.5-preview-free` | **Free / unlimited (limited time)**. `cat-jam-free` was dropped from Go in December 2026 (400 "isn't included in OpenCode Go"); `space-bunny-free` has answered "Model is unavailable" since 2026-10-13; `longcat-2.5-preview-free` is not review-capable. See below |
-| `glm-5.3-flash` | $60 — good all-round reviewer; what this repo uses (fallback `kimi-k3`) since 2026-12-24 |
+| `glm-5.3-flash` | $60 — fast, cheap second reviewer; this repo pairs it with `deepseek-v4.1-flash` (see below) |
 | `kimi-k2.7-code` | $60 — coding specialist, good subagent/main |
 | `kimi-k2.6`, `kimi-k3` | $60 |
 | `deepseek-v4-flash`, `deepseek-v4.1-flash` | $30 / $60 |
@@ -57,18 +57,19 @@ run instead of failing.
 
 Go's free models come and go: the table above was checked on 2026-10-02, and
 `cat-jam-free` (used by this repo from 2026-10-15 until Go dropped it in
-December 2026) appeared after it. The recommended config is `glm-5.3-flash`,
-which counts against the Go plan's allowance, with `kimi-k3` as fallback; any
-free model must always be paired with
+December 2026) appeared after it. The recommended config is `deepseek-v4.1-flash`
+with `glm-5.3-flash` as fallback, both of which count against the Go plan's
+allowance; any free model must always be paired with
 [`fallback_models`](../configuration.md#model-fallback):
 
 ```yaml
 providers:
   go:
     protocol: openai-chat
-    model: glm-5.3-flash
+    model: deepseek-v4.1-flash
+    extra_body: { max_tokens: 64000 } # it reasons at length
     fallback_models:
-      - kimi-k3
+      - glm-5.3-flash
     base_url: https://opencode.ai/zen/go/v1
     key_from: secrets.OPENCODE_API_KEY
 ```
@@ -83,9 +84,24 @@ could a much harder prompt instruction. `space-bunny-free` honours the JSON
 contract on real diffs. This repo reviewed itself with it until OpenCode began
 answering it with `Upstream request failed: Model is unavailable` (2026-10-13).
 It then used `cat-jam-free`, which reviewed 2/2 in a few seconds, until Go
-dropped it in December 2026; it now runs `glm-5.3-flash` with `kimi-k3` as fallback. A trial of
+dropped it in December 2026. A trial of
 `deepseek-v4-flash` finished only 2 of 10 agent calls: it kept thinking until
 it hit even a 16000-token output budget.
+
+This repo now runs `deepseek-v4.1-flash` as the synthesizing reviewer and
+`glm-5.3-flash` as the second one. They were picked on 2026-12-24 from one run
+per setup over 12 past pull requests of a clinic app, with 14 bugs that were
+later confirmed and fixed, judged by hand:
+
+| Setup | Known bugs found |
+|---|---|
+| `deepseek-v4.1-flash` + `glm-5.3-flash` | 7 of 14 |
+| `deepseek-v4.1-flash` for both | 6 of 14 |
+| `glm-5.3-flash` for both | 5 of 14 |
+
+One run each is a small sample, so read a difference of one bug as noise.
+`glm-5.3` could not finish most cases within 32000 output tokens. DeepSeek also
+needs a large `max_tokens` (the config uses 64000).
 
 Verify before you trust a model on a real diff, not a toy prompt:
 
