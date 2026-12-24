@@ -45082,6 +45082,8 @@ const OpenReviewConfig = objectType({
         lang: stringType().default("en"),
         ignore: arrayType(stringType()).default([]),
         max_diff_chars: numberType().int().positive().default(80000),
+        // Each extra batch is one more model call per agent.
+        max_diff_batches: numberType().int().min(1).max(20).default(3),
         // Wall-clock budget for the whole run (issue #51). Once exhausted, no new
         // agent call starts and remaining agents report `budget-exhausted`.
         // Worst case was reviews x agents x (1+retries) x timeout_s (~42 min).
@@ -46807,6 +46809,92 @@ function scopeDiff(files, parsed, totalInScope) {
     return (`${body}\n\n# OpenReview scope note: ${picked.length} of ${totalInScope} in-scope changed ` +
         `file(s) are included, matched against if_paths. ${omitted} omitted. Judge only the ` +
         `files above.`);
+}
+/**
+ * Review priority for one changed path: 0 = source and everything else,
+ * 1 = docs, 2 = low-value lockfiles/build output/vendored files.
+ */
+function diffFilePriority(file) {
+    const base = (file.split("/").pop() ?? file).toLowerCase();
+    const under = (dir) => file.startsWith(`${dir}/`) || file.includes(`/${dir}/`);
+    if (base === "package-lock.json" ||
+        base === "npm-shrinkwrap.json" ||
+        base === "yarn.lock" ||
+        base === "pnpm-lock.yaml" ||
+        base === "go.sum" ||
+        base.endsWith(".lock") ||
+        /\.min\.(?:js|css)$/.test(base) ||
+        base.endsWith(".map") ||
+        base.endsWith(".snap") ||
+        ["dist", "build", "vendor", "node_modules"].some(under)) {
+        return 2;
+    }
+    if (/\.(?:md|mdx|rst|txt)$/.test(base) || ["docs", "website"].some(under))
+        return 1;
+    return 0;
+}
+/**
+ * Split a scoped diff's files into batches that each fit `maxChars` (each
+ * file costs its `--- a/... +++ b/... patch` text plus a 2-char separator).
+ * Files are ranked source/all (0), docs (1), then low-value files like
+ * lockfiles and build output (2), stable within each group, and packed
+ * first-fit in ranked order. Files past `maxBatches` go to `leftOut`, which
+ * the sticky comment names; an oversized file that gets its own batch is
+ * also listed in `oversized` because the agent will cut inside it. When
+ * everything fits in one batch, files keep their original `files` order so
+ * small PRs send exactly the same diff as before.
+ */
+function planDiffBatches(files, parsed, maxChars, maxBatches) {
+    const byFile = new Map(parsed.map((p) => [p.file, p]));
+    const entries = files
+        .filter((file) => byFile.has(file))
+        .map((file) => {
+        const p = byFile.get(file);
+        return { file, size: `--- a/${file}\n+++ b/${file}\n${p.patch}`.length + 2 };
+    });
+    if (entries.length === 0)
+        return { batches: [], leftOut: [], oversized: [] };
+    const total = entries.reduce((sum, e) => sum + e.size, 0);
+    if (maxBatches >= 1 && total <= maxChars) {
+        return { batches: [entries.map((e) => e.file)], leftOut: [], oversized: [] };
+    }
+    const ranked = [...entries].sort((a, b) => diffFilePriority(a.file) - diffFilePriority(b.file));
+    const batches = [];
+    const used = [];
+    const leftOut = [];
+    const oversized = [];
+    for (const e of ranked) {
+        if (e.size > maxChars) {
+            if (batches.length < maxBatches) {
+                batches.push([e.file]);
+                used.push(e.size);
+                oversized.push(e.file);
+            }
+            else {
+                leftOut.push(e.file);
+            }
+            continue;
+        }
+        let placed = false;
+        for (let i = 0; i < batches.length; i++) {
+            if (used[i] + e.size <= maxChars) {
+                batches[i].push(e.file);
+                used[i] += e.size;
+                placed = true;
+                break;
+            }
+        }
+        if (placed)
+            continue;
+        if (batches.length < maxBatches) {
+            batches.push([e.file]);
+            used.push(e.size);
+        }
+        else {
+            leftOut.push(e.file);
+        }
+    }
+    return { batches, leftOut, oversized };
 }
 /**
  * Commentable line ranges of a unified patch, in new-file coordinates
@@ -48996,8 +49084,8 @@ async function run() {
         const perReview = [];
         // Incremental parsed diff, shared by every incremental review in the run.
         const parsedInc = incDiff ? splitDiff(incDiff.diff) : [];
-        /** Reviews whose diff was cut at max_diff_chars, for the sticky. */
-        const diffCuts = [];
+        /** Reviews whose diff was batched or partly left out, for the sticky. */
+        const diffCoverage = [];
         const incIgnore = config.defaults.ignore ?? [];
         for (const review of config.reviews) {
             const prior = priorByReview.get(review.id) ?? null;
@@ -49057,14 +49145,35 @@ async function run() {
             // additive diff instead (issue #18).
             const useParsed = incActive ? parsedInc : parsedDiff;
             const scopedDiff = scopeDiff(scopedFiles, useParsed, baseFiles.length);
-            // Agents only see the first max_diff_chars of the diff (runAgent cuts
-            // it). That cut used to be silent: the sticky read like a full review
-            // of a PR whose tail no agent ever saw.
+            // Big diffs are split into ranked batches (one sequential model call
+            // per batch) instead of silently dropping everything past
+            // max_diff_chars. Small diffs keep the exact single-diff prompt.
             const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
-            if (scopedDiff.length > maxDiffChars) {
-                diffCuts.push(`\`${review.id}\` saw ${maxDiffChars.toLocaleString("en-US")} of ${scopedDiff.length.toLocaleString("en-US")} diff chars`);
-                logWarning(`Review ${review.id}: diff is ${scopedDiff.length} chars, over defaults.max_diff_chars (${maxDiffChars}); ` +
-                    `agents see only the first ${maxDiffChars}.`);
+            let diffBatches;
+            if (scopedDiff.length <= maxDiffChars) {
+                diffBatches = [scopedDiff];
+            }
+            else {
+                // Leaves room for the batch note so the agent's cut never lands in a patch.
+                const plan = planDiffBatches(scopedFiles, useParsed, maxDiffChars - 300, config.defaults.max_diff_batches ?? 3);
+                const n = plan.batches.length;
+                diffBatches = plan.batches.map((batchFiles, i) => scopeDiff(batchFiles, useParsed, 0) +
+                    `\n\n# OpenReview batch note: batch ${i + 1} of ${n}. ` +
+                    `The PR's other changed files are reviewed in separate batches; judge only the files above.`);
+                if (diffBatches.length === 0)
+                    diffBatches = [scopedDiff];
+                const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
+                if (n > 1 || plan.leftOut.length > 0 || plan.oversized.length > 0) {
+                    const names = (list) => list.slice(0, 10).map((f) => `\`${f}\``).join(", ") +
+                        (list.length > 10 ? `, and ${list.length - 10} more` : "");
+                    let facts = `reviewed ${reviewed} of ${scopedFiles.length} files in ${n} batch(es)`;
+                    if (plan.leftOut.length > 0)
+                        facts += `; left out: ${names(plan.leftOut)}`;
+                    if (plan.oversized.length > 0)
+                        facts += `; cut inside: ${names(plan.oversized)}`;
+                    diffCoverage.push(`\`${review.id}\` ${facts}`);
+                    logWarning(`Review ${review.id}: ${facts}.`);
+                }
             }
             logDebug(`Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
                 `(${scopedDiff.length} chars)`);
@@ -49113,39 +49222,7 @@ async function run() {
                     }
                 }
                 const p = provider;
-                return (priorFindings) => runAgentWithFallback({
-                    agentName: a.name,
-                    providerName: a.provider,
-                    provider: p,
-                    instructions: a.instructions,
-                    diff: scopedDiff,
-                    lang: config.defaults.lang ?? "en",
-                    keys,
-                    maxDiffChars: config.defaults.max_diff_chars ?? 80000,
-                    sessionId,
-                    contextBlock,
-                    deadlineAt,
-                    priorFindings,
-                    // Validation duty sits with the subagents; the synthesizer
-                    // inherits each finding's status through its cited sources.
-                    priorReview: !isMain ? priorReview : undefined,
-                    suggestFixes: review.suggest_fixes ?? true,
-                })
-                    .then((result) => ({
-                    findings: result.findings,
-                    usage: result.usage,
-                    seconds: result.seconds,
-                    attempts: result.attempts,
-                    startedAt: result.startedAt,
-                    endedAt: result.endedAt,
-                    outcome: result.outcome,
-                    agent: a.name,
-                    providerName: a.provider,
-                    model: result.model,
-                    synthesis: result.synthesis,
-                    legs: result.legs,
-                }))
-                    .catch((e) => {
+                const failedTask = (e) => {
                     const msg = e.message;
                     logWarning(`Agent ${a.name} failed: ${msg}`);
                     // A failed agent still spent tokens on its attempts (issue #52):
@@ -49169,7 +49246,118 @@ async function run() {
                         model: p.model,
                         legs: e instanceof ChainFailedError ? e.legs : undefined,
                     };
-                });
+                };
+                const mergeSynthesisBatches = (parts) => {
+                    const synths = parts
+                        .map((part) => part.synthesis)
+                        .filter((s) => s !== undefined);
+                    if (synths.length === 0)
+                        return undefined;
+                    if (synths.length === 1 && parts.length === 1)
+                        return synths[0];
+                    const sourceIds = new Set(synths.flatMap((s) => s.sources.flat()));
+                    const dismissed = new Map();
+                    for (const s of synths) {
+                        for (const d of s.dismissed) {
+                            if (!dismissed.has(d.id) && !sourceIds.has(d.id))
+                                dismissed.set(d.id, d);
+                        }
+                    }
+                    return {
+                        summary: synths.map((s) => s.summary.trim()).filter(Boolean).join(" "),
+                        walkthrough: synths.flatMap((s) => s.walkthrough),
+                        dismissed: [...dismissed.values()],
+                        sources: synths.flatMap((s) => s.sources),
+                    };
+                };
+                const mergeResults = (parts) => {
+                    const first = parts[0];
+                    const last = parts[parts.length - 1];
+                    const usages = parts
+                        .map((part) => part.usage)
+                        .filter((u) => u !== null);
+                    const usage = usages.length === 0
+                        ? null
+                        : usages.reduce((sum, u) => ({ in: sum.in + u.in, out: sum.out + u.out }), { in: 0, out: 0 });
+                    const outcome = parts.some((part) => part.outcome === "ok")
+                        ? "ok"
+                        : parts.some((part) => part.outcome === "no-findings")
+                            ? "no-findings"
+                            : first.outcome;
+                    const legs = parts.some((part) => part.legs !== undefined)
+                        ? parts.flatMap((part) => part.legs ?? [])
+                        : undefined;
+                    return {
+                        findings: parts.flatMap((part) => part.findings),
+                        usage,
+                        seconds: parts.reduce((sum, part) => sum + part.seconds, 0),
+                        attempts: parts.reduce((sum, part) => sum + part.attempts, 0),
+                        startedAt: first.startedAt,
+                        endedAt: last.endedAt,
+                        outcome,
+                        agent: a.name,
+                        providerName: a.provider,
+                        model: last.model,
+                        synthesis: isMain ? mergeSynthesisBatches(parts) : undefined,
+                        legs,
+                    };
+                };
+                return async (priorFindings) => {
+                    const callBatch = (diff) => runAgentWithFallback({
+                        agentName: a.name,
+                        providerName: a.provider,
+                        provider: p,
+                        instructions: a.instructions,
+                        diff,
+                        lang: config.defaults.lang ?? "en",
+                        keys,
+                        maxDiffChars: config.defaults.max_diff_chars ?? 80000,
+                        sessionId,
+                        contextBlock,
+                        deadlineAt,
+                        priorFindings,
+                        // Validation duty sits with the subagents; the synthesizer
+                        // inherits each finding's status through its cited sources.
+                        priorReview: !isMain ? priorReview : undefined,
+                        suggestFixes: review.suggest_fixes ?? true,
+                    });
+                    const toTask = (result) => ({
+                        findings: result.findings,
+                        usage: result.usage,
+                        seconds: result.seconds,
+                        attempts: result.attempts,
+                        startedAt: result.startedAt,
+                        endedAt: result.endedAt,
+                        outcome: result.outcome,
+                        agent: a.name,
+                        providerName: a.provider,
+                        model: result.model,
+                        synthesis: result.synthesis,
+                        legs: result.legs,
+                    });
+                    if (diffBatches.length === 1) {
+                        return callBatch(diffBatches[0]).then(toTask).catch(failedTask);
+                    }
+                    const parts = [];
+                    for (let i = 0; i < diffBatches.length; i++) {
+                        if (i > 0 && Date.now() >= deadlineAt) {
+                            logWarning(`Agent ${a.name}: run budget exhausted after batch ${i}/${diffBatches.length}; keeping earlier batches.`);
+                            break;
+                        }
+                        try {
+                            parts.push(toTask(await callBatch(diffBatches[i])));
+                        }
+                        catch (e) {
+                            if (parts.length === 0)
+                                return failedTask(e);
+                            logWarning(`Agent ${a.name} failed on batch ${i + 1}/${diffBatches.length}: ${e.message}`);
+                            break;
+                        }
+                    }
+                    if (parts.length === 0)
+                        return failedTask(new Error("no diff batches to review"));
+                    return mergeResults(parts);
+                };
             };
             const subTasks = subDefs
                 .map((a) => makeTask(a, false))
@@ -49454,9 +49642,9 @@ async function run() {
         if (injectionNote) {
             extras.push(`\n\n> ⚠️ ${injectionNote}.`);
         }
-        if (diffCuts.length > 0) {
-            extras.push(`\n\n> ⚠️ Diff cut at \`defaults.max_diff_chars\`: ${diffCuts.join("; ")}. ` +
-                `Changes past the cut were not reviewed; raise the limit or split the PR.`);
+        if (diffCoverage.length > 0) {
+            extras.push(`\n\n> ⚠️ Diff coverage: ${diffCoverage.join("; ")}. ` +
+                `Raise \`defaults.max_diff_batches\` or \`defaults.max_diff_chars\`, or narrow \`if_paths\`, to review more.`);
         }
         if (truncated || omitted.length > 0) {
             const bits = [];

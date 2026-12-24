@@ -14,6 +14,8 @@ import {
   applyDegradedFloor,
   splitDiff,
   scopeDiff,
+  planDiffBatches,
+  diffFilePriority,
   parseHunkRanges,
   lineInRanges,
   applySuppression,
@@ -289,6 +291,102 @@ describe("splitDiff / scopeDiff (issue #47)", () => {
     assert.match(out, /NO patch text is available/);
     assert.match(out, /Report no findings rather than guessing/);
     assert.ok(!out.includes("Judge only the files above"));
+  });
+});
+
+describe("diffFilePriority", () => {
+  it("ranks source first, docs next, low-value files last", () => {
+    assert.equal(diffFilePriority("src/a.ts"), 0);
+    assert.equal(diffFilePriority("Makefile"), 0);
+    assert.equal(diffFilePriority("README.md"), 1);
+    assert.equal(diffFilePriority("website/docs/page.mdx"), 1);
+    assert.equal(diffFilePriority("docs/guide.rst"), 1);
+    assert.equal(diffFilePriority("notes.txt"), 1);
+    assert.equal(diffFilePriority("package-lock.json"), 2);
+    assert.equal(diffFilePriority("npm-shrinkwrap.json"), 2);
+    assert.equal(diffFilePriority("web/yarn.lock"), 2);
+    assert.equal(diffFilePriority("pnpm-lock.yaml"), 2);
+    assert.equal(diffFilePriority("go.sum"), 2);
+    assert.equal(diffFilePriority("assets/app.min.js"), 2);
+    assert.equal(diffFilePriority("assets/app.min.css"), 2);
+    assert.equal(diffFilePriority("assets/app.js.map"), 2);
+    assert.equal(diffFilePriority("src/__snapshots__/a.snap"), 2);
+    assert.equal(diffFilePriority("dist/bundle.js"), 2);
+    assert.equal(diffFilePriority("build/out.js"), 2);
+    assert.equal(diffFilePriority("vendor/lib.js"), 2);
+    assert.equal(diffFilePriority("node_modules/pkg/index.js"), 2);
+  });
+});
+
+describe("planDiffBatches", () => {
+  const build = (files: string[]) =>
+    files
+      .map((f) => `--- a/${f}\n+++ b/${f}\n@@ -1,2 +1,3 @@\n ctx\n+added in ${f}\n`)
+      .join("\n\n");
+  const sizeOf = (p: { file: string; patch: string }) =>
+    `--- a/${p.file}\n+++ b/${p.file}\n${p.patch}`.length + 2;
+
+  it("keeps one batch in original files order when everything fits", () => {
+    const files = ["package-lock.json", "docs/readme.md", "src/a.ts"];
+    const parsed = splitDiff(build(files));
+    const total = parsed.reduce((sum, p) => sum + sizeOf(p), 0);
+    const plan = planDiffBatches(files, parsed, total, 3);
+    assert.deepEqual(plan, { batches: [files], leftOut: [], oversized: [] });
+  });
+
+  it("places lockfiles and docs after source files when splitting", () => {
+    const files = ["package-lock.json", "README.md", "src/a.ts", "src/b.ts"];
+    const parsed = splitDiff(build(files));
+    const maxChars = Math.max(...parsed.map(sizeOf));
+    const plan = planDiffBatches(files, parsed, maxChars, 4);
+    assert.deepEqual(plan.batches.flat(), [
+      "src/a.ts",
+      "src/b.ts",
+      "README.md",
+      "package-lock.json",
+    ]);
+    assert.deepEqual(plan.leftOut, []);
+  });
+
+  it("packs first-fit across batches", () => {
+    const files = ["src/aaaa.ts", "src/bb.ts", "src/c.ts"];
+    const parsed = splitDiff(build(files));
+    const [a, , c] = parsed.map(sizeOf);
+    // The largest file fills batch 0, the middle file starts batch 1, then
+    // the smallest fits back in batch 0's remaining room.
+    const plan = planDiffBatches(files, parsed, a + c, 3);
+    assert.deepEqual(plan.batches, [["src/aaaa.ts", "src/c.ts"], ["src/bb.ts"]]);
+  });
+
+  it("puts files past maxBatches into leftOut", () => {
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"];
+    const parsed = splitDiff(build(files));
+    const maxChars = Math.max(...parsed.map(sizeOf));
+    const plan = planDiffBatches(files, parsed, maxChars, 2);
+    assert.equal(plan.batches.length, 2);
+    assert.deepEqual(plan.batches.flat(), ["src/a.ts", "src/b.ts"]);
+    assert.deepEqual(plan.leftOut, ["src/c.ts", "src/d.ts"]);
+    assert.deepEqual(plan.oversized, []);
+  });
+
+  it("gives an oversized file its own batch and lists it in oversized", () => {
+    const small = "@@ -1,2 +1,3 @@\n ctx\n+small\n";
+    const big = `@@ -1,2 +1,3 @@\n ctx\n+${"x".repeat(400)}\n`;
+    const diff =
+      `--- a/src/a.ts\n+++ b/src/a.ts\n${small}\n\n` +
+      `--- a/src/big.ts\n+++ b/src/big.ts\n${big}`;
+    const parsed = splitDiff(diff);
+    const smallSize = sizeOf(parsed.find((p) => p.file === "src/a.ts")!);
+    const plan = planDiffBatches(["src/a.ts", "src/big.ts"], parsed, smallSize + 10, 3);
+    assert.deepEqual(plan.batches, [["src/a.ts"], ["src/big.ts"]]);
+    assert.deepEqual(plan.oversized, ["src/big.ts"]);
+    assert.deepEqual(plan.leftOut, []);
+  });
+
+  it("ignores files without a parsed entry", () => {
+    const parsed = splitDiff(build(["src/a.ts"]));
+    const plan = planDiffBatches(["src/a.ts", "src/missing.ts"], parsed, 10000, 3);
+    assert.deepEqual(plan, { batches: [["src/a.ts"]], leftOut: [], oversized: [] });
   });
 });
 
