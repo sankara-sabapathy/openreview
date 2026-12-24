@@ -62,13 +62,37 @@ const OUTCOME_LABEL: Record<string, string> = {
   error: "❌ failed",
 };
 
-function logoImg(): string {
-  return `<img src="${logoUrl()}" width="28" height="28" align="left" alt="OpenReview AI" />`;
+/** Inline brand mark for comment headers. It lives inside the heading/text
+ * line (no float), so GitHub keeps it on the same visual line, honors
+ * `align="middle"` for vertical centering, and lets narrow/mobile wrap the
+ * title naturally. */
+function logoImg(size = 28): string {
+  // Decorative: the heading/text right beside it already names OpenReview AI,
+  // so an empty alt avoids screen readers announcing the brand twice.
+  return `<img src="${logoUrl()}" width="${size}" height="${size}" align="middle" alt="" />`;
+}
+
+/** Heading with the logo inline: `## <img ... /> Title`. The image sits on the
+ * same line as the heading text without float hacks or a stray `<br />`. */
+function brandedHeading(level: number, title: string): string {
+  const size = level <= 2 ? 28 : 20;
+  return `${"#".repeat(level)} ${logoImg(size)} ${title}`;
+}
+
+/** Inject the brand mark into the first line of an already-headed section.
+ * Append mode only brands a fresh comment; history sections stay compact. */
+function withBrandHeader(section: string): string {
+  const nl = section.indexOf("\n");
+  const first = nl === -1 ? section : section.slice(0, nl);
+  const rest = nl === -1 ? "" : section.slice(nl);
+  const m = /^(#{1,6})\s+(.*)$/.exec(first);
+  if (!m) return `${logoImg()}\n\n${section}`;
+  return brandedHeading(m[1].length, m[2]) + rest;
 }
 
 /** Fresh sticky body for append mode's first run and post-rotation runs. */
 function freshAppendBody(section: string): string {
-  return [STICKY_MARKER, logoImg(), section, `\n${REREVIEW_LINE}`].join("\n");
+  return [STICKY_MARKER, withBrandHeader(section), `\n${REREVIEW_LINE}`].join("\n");
 }
 
 /** One review's row in the sticky. `synthesis`/`dismissed` come from the
@@ -182,11 +206,7 @@ function verdictTitle(verdict: string, status: RunStatus): string {
 function renderRunBody(opts: RunContentOpts): string[] {
   const status = opts.status ?? "ok";
   const findings = opts.findings ?? [];
-  const lines: string[] = [];
-  lines.push("");
-  lines.push("");
-  lines.push("<br />");
-  lines.push("");
+  const lines: string[] = [""];
   if (status === "partial") {
     const failed = opts.perReview.filter((r) => r.counted === false).map((r) => r.id);
     lines.push(
@@ -455,11 +475,10 @@ export function renderStickyBody(opts: {
   const status = opts.status ?? "ok";
   const lines: string[] = [];
   lines.push(STICKY_MARKER);
-  lines.push(logoImg());
   // Fail loud: a run where nothing was reviewed must never read as a pass
   // (issue #46). "APPROVE / No actionable findings. Nice work." was printed for
   // runs where every agent had errored.
-  lines.push(`## OpenReview AI — ${verdictTitle(opts.verdict, status)}`);
+  lines.push(brandedHeading(2, `OpenReview AI — ${verdictTitle(opts.verdict, status)}`));
   lines.push(...renderRunBody(opts));
   if (opts.runUrl) lines.push(`\n<sub>Run: ${opts.runUrl}</sub>`);
   if (opts.headSha && opts.stateReviews) lines.push(`\n${renderStickyState(opts.headSha, opts.stateReviews)}`);
@@ -664,7 +683,7 @@ export async function createInlineReview(
   // File-level (line-less) findings used to be silently discarded by the
   // `.filter(line > 0)`; they now ride in the review body (issue #53).
   let body =
-    `<img src="${logoUrl()}" width="20" height="20" alt="OpenReview AI" /> **OpenReview AI:** ${verdict} (${findings.length} findings)`;
+    `${logoImg(20)} **OpenReview AI:** ${verdict} (${findings.length} findings)`;
   if (fileLevel.length > 0) {
     const shown = fileLevel.slice(0, 10);
     body += "\n\n**File-level notes:**\n" + shown.map((f) => `- \`${f.file}\`: ${f.comment}`).join("\n");
