@@ -524,7 +524,12 @@ export const ReviewConfig = z.object({
   strategy: z.enum(["any", "all", "majority"]).default("any"),
   // Extra full files to include as context (globs, repo-relative).
   context_files: z.array(z.string()).default([]),
-  // Include full content of changed in-scope files (bounded by max_context_chars).
+  // How changed files are supplied as cross-file context:
+  // auto (default) = enclosing-function/hunk excerpts; full = whole changed
+  // files (pre-0.19 behavior); off = no context block at all.
+  context_mode: z.enum(["auto", "full", "off"]).optional(),
+  // Legacy alias for context_mode: true => full, false => auto (when context_mode
+  // is not set). Kept working for existing configs; new configs use context_mode.
   include_full_files: z.boolean().optional(),
   // Per-review context budget override (defaults to defaults.max_context_chars).
   max_context_chars: z.number().int().nonnegative().optional(),
@@ -582,7 +587,9 @@ export const OpenReviewConfig = z.object({
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),
       max_context_chars: z.number().int().nonnegative().default(20000),
-      include_full_files: z.boolean().default(true),
+      context_mode: z.enum(["auto", "full", "off"]).optional(),
+      // Legacy alias; when unset, context_mode defaults to auto.
+      include_full_files: z.boolean().optional(),
       // Noise defaults (issue #21). Severity stays owned by verdict.min_severity.
       profile: z.enum(["quiet", "balanced", "assertive"]).default("balanced"),
       min_confidence: z.number().min(0).max(1).optional(),

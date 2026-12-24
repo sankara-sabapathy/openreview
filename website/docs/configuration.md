@@ -21,8 +21,9 @@ defaults:
   # names any files skipped as binary/unrenderable or over the cap).
   max_runtime_s: 1200           # wall-clock budget for the whole run (default 1200)
   max_concurrency: 4            # agents in flight per review (default 4)
-  max_context_chars: 20000       # cross-file context budget per review (0 = diff only)
-  include_full_files: true       # include full changed files as context by default
+  max_context_chars: 20000       # context budget per review (0 = diff only)
+  context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
+  # include_full_files: false    # legacy alias: true => full, false => auto (when context_mode is not set)
 
 providers:
   go: # any name; referenced by agents below
@@ -78,20 +79,37 @@ inside when a single file is oversized.
 
 ## File context (beyond the diff)
 
-Agents receive more than hunks: the full content of changed in-scope files (each
-capped at 12KB), plus call-site excerpts for top-level symbols those files define
-(who imports/calls them elsewhere — changed files themselves are never cited as
-callers), plus any `context_files` globs — all inside a `<context>` block bounded
-by `max_context_chars` (default 20KB, `0` disables everything including excerpts). Findings must ground in the diff; context is
-evidence only (agents are instructed never to flag context-only code). The repo
-is walked once per run and shared by all reviews; excerpt hunting stops at a
-2MB scan budget and only traces symbols the changed files actually define.
+`context_mode` chooses the changed-file evidence sent to agents:
+
+- `auto` (default): each changed hunk is expanded to its enclosing function or
+  class (with line numbers), plus a short file header of imports/types when the
+  first hunk sits well below it. Unrelated functions and the rest of the file stay
+  out, and lines already present in diff hunks are omitted, which cuts the
+  duplicate payload the diff already carries. Tiny files and patches without
+  hunk ranges fall back to the whole file, so auto never sends more than full
+  mode would.
+- `full`: the whole content of changed in-scope files (each capped at 12KB),
+  matching the pre-0.19 behavior.
+- `off`: no context block at all (diff-only).
+
+In every mode, explicit `context_files` globs and call-site excerpts are still
+part of the `<context>` block (unless `off` or `max_context_chars: 0`). Call-site
+excerpts trace top-level symbols defined in changed files (who imports/calls them
+elsewhere — changed files themselves are never cited as callers), and the whole
+block is bounded by `max_context_chars` (default 20KB). Evidence must still ground
+in the diff; context is evidence only. The repo is walked once per run and shared
+by all reviews; excerpt hunting stops at a 2MB scan budget. On large PRs, context
+is built per diff batch from that batch's files, so each batch pays only for its
+own evidence.
+
+`include_full_files` is kept as a legacy alias: `true` maps to `full`, `false`
+maps to `auto` when `context_mode` is not set.
 
 ```yaml
 reviews:
   - id: general-quality
     context_files: ["src/types.ts", "db/schema.sql"] # always include these
-    include_full_files: true   # or false for diff-only reviews
+    context_mode: auto         # auto | full | off (default auto)
     max_context_chars: 20000   # per-review budget override
 ```
 

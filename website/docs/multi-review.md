@@ -24,17 +24,22 @@ global_verdict:
 ```
 
 - **`main` synthesizes** (`main_mode: synthesize`, the default). Subagents
-  review first; `main` then gets the diff plus their findings (each with an id)
-  and returns the final list: duplicates merged, false positives dismissed with
-  a reason, issues the others missed added. It also writes a **PR summary** and a
+  review first; duplicate subagent findings are collapsed before they reach
+  `main`, which then gets the batch diff plus the remaining findings (each with
+  an id) and returns the final list: false positives dismissed with a reason,
+  issues the others missed added. It also writes a **PR summary** and a
   per-file **walkthrough**, both shown on the sticky under the verdict, with a
-  collapsed list of what it dismissed and why. It is fail-safe: a subagent
-  finding the synthesizer never mentions is kept as reported, and if the
-  synthesizer fails (error, unusable reply, run budget spent) the review falls
-  back to the plain union of subagent findings and is floored like any partial
-  review. The cost is latency: `main` waits for the slowest subagent. Set
-  `main_mode: parallel` to run `main` alongside the subagents as one more
-  reviewer (the behavior before 0.13), with no summary or walkthrough.
+  collapsed list of what it dismissed and why. The synthesizer skips cross-file
+  context (the diff and findings are its evidence), keeping that second full
+  pass slimmer. It is fail-safe: a subagent finding the synthesizer never
+  mentions is kept as reported, and if the synthesizer fails (error, unusable
+  reply, run budget spent) the review falls back to the plain union of subagent
+  findings and is floored like any partial review. If subagents found nothing
+  (or there are none), `main` runs as a plain reviewer with no synthesizer prose
+  or summary; the lead still gets an independent look. The cost is latency:
+  `main` waits for the slowest subagent. Set `main_mode: parallel` to run
+  `main` alongside the subagents as one more reviewer (the behavior before
+  0.13), with no summary or walkthrough.
 - Each agent in a review casts one **ballot**: its own verdict over its own findings (`mode` + `min_severity`). `strategy` combines them:
   `any` = most severe ballot wins (identical to the old pooled behavior), `all` = unanimous to escalate, `majority` =
   median ballot (even-count ties break toward more severe). A finding the synthesizer merged from

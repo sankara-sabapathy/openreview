@@ -113,10 +113,12 @@ reviews:
     # suppress: ["compat-date"] # decided items: rebutted patterns that must not resurrect
     # incremental: false # re-review only head-vs-last-reviewed-SHA on synchronize, carrying prior findings (opt-in)
     # suggest_fixes: false # set false to disable one-click fix blocks (default true)
-    # Cross-file context (see website/docs/configuration): full changed files +
-    # call-site excerpts are automatic (bounded by max_context_chars); add more:
+    # Cross-file context (see website/docs/configuration): auto mode sends
+    # enclosing-function/hunk excerpts plus call-site excerpts (bounded by
+    # max_context_chars); add explicit files when needed:
     # context_files: ["src/types.ts", "db/schema.sql"]
-    # include_full_files: true
+    # context_mode: auto # auto | full | off (default auto)
+    # include_full_files: false # legacy alias; true => full, false => auto
     # max_context_chars: 20000
     # synthesize (default): subagents run first, then main merges/dismisses
     # their findings and writes the PR summary + walkthrough. parallel: main is

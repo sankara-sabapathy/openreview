@@ -33,7 +33,8 @@ defaults:
   max_concurrency: 4
   # Cross-file context budget + noise defaults (commented = defaults shown).
   # max_context_chars: 20000
-  # include_full_files: true
+  # context_mode: auto # auto (enclosing-function/hunk excerpts) | full | off
+  # include_full_files: false # legacy alias: true => full, false => auto
   # profile: balanced # quiet | balanced | assertive
   # min_confidence: 0.6
   # max_findings: 10
@@ -147,10 +148,12 @@ reviews:
     # appliable ```suggestion blocks inline and a fenced Suggested fixes section on the sticky.
     # Default true, shown here commented since the default already applies.
     # suggest_fixes: false
-    # Cross-file context: full changed files + call-site excerpts automatic
-    # (bounded by max_context_chars below); add explicit files when needed:
+    # Cross-file context: auto mode sends enclosing-function/hunk excerpts +
+    # call-site excerpts (bounded by max_context_chars below); add explicit
+    # files when needed:
     # context_files: ["src/config.ts"]
-    # include_full_files: true
+    # context_mode: auto
+    # include_full_files: false # legacy alias: true => full, false => auto
     # max_context_chars: 20000
     # synthesize (default): main runs after the subagents, merges or dismisses
     # their findings, and writes the PR summary + walkthrough on the sticky.

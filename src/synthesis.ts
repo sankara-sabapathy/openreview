@@ -138,7 +138,9 @@ export function mergeSynthesis(
       return;
     }
     const origins = srcs.map((id) => byId.get(id)!);
-    const agents = [...new Set(origins.map((o) => o.agent))];
+    // Pre-deduped subagent findings carry "a+b" attribution; split it so a
+    // merged result keeps one clean ballot per source agent.
+    const agents = [...new Set(origins.flatMap((o) => o.agent.split("+").map((s) => s.trim()).filter(Boolean)))];
     // Validation inherits through the merge (issue #18): the synthesizer
     // never sees the prior round itself, so a merged finding keeps its
     // sources' verdict — fixed only when every source says fixed.

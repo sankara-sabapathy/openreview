@@ -32,7 +32,7 @@ import {
 import { parseAskComment, buildAskPrompt, collectFeedbackSignals, isAskAllowed, resolveAskProvider } from "./ask.js";
 import { renderStickyBody, upsertStickyComment, appendStickySection, renderAppendSection, createInlineReview, findStickyComment, parseStickyState, sanitizeErrorDetail, type RunStatus, type StickyFindingState } from "./github.js";
 import { initLogger, logInfo, logWarning, logDebug } from "./logger.js";
-import { buildContextBlock, buildRepoIndex } from "./context.js";
+import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { authorizeTrigger } from "./authorize.js";
 import { labelFindings, renderPriorFindings, mergeSynthesis, type Synthesis } from "./synthesis.js";
 
@@ -372,12 +372,15 @@ export async function runReviewAgents<R extends { findings: Finding[]; synthesis
   subs: (() => Promise<R>)[];
   synthesize: boolean;
   maxConcurrency: number;
+  /** Collapse duplicate subagent findings before handing them to the
+   * synthesizer (the final dedupe still runs after synthesis). */
+  dedupeSubFindings?: boolean;
 }): Promise<{
   results: R[];
   findings: Finding[];
   dismissed: { finding: Finding; reason: string }[];
   synthesis?: Synthesis;
-  /** Subagent findings handed to the synthesizer (0 in parallel mode). */
+  /** Subagent findings handed to the synthesizer (0 when nothing was synthesized). */
   reported: number;
 }> {
   const { main, subs, synthesize, maxConcurrency } = opts;
@@ -386,11 +389,27 @@ export async function runReviewAgents<R extends { findings: Finding[]; synthesis
     return { results, findings: results.flatMap((r) => r.findings), dismissed: [], reported: 0 };
   }
   const subResults = await runPooled(subs, maxConcurrency);
-  const labeled = labelFindings(subResults.flatMap((r) => r.findings));
+  const subFindings = subResults.flatMap((r) => r.findings);
+  const deduped = opts.dedupeSubFindings ? dedupeFindings(subFindings) : subFindings;
+  const labeled = labelFindings(deduped);
+  if (labeled.length === 0) {
+    // Nothing to synthesize. Run main as a plain reviewer so a single-agent
+    // frugal pass does not pay for the synthesis schema/summary/prose, and a
+    // silent subagent pass still gets the lead's independent check. It keeps
+    // its cross-file context on this path.
+    const mainResult = await main();
+    const results = [mainResult, ...subResults];
+    return {
+      results,
+      findings: [...mainResult.findings, ...subFindings],
+      dismissed: [],
+      reported: 0,
+    };
+  }
   const mainResult = await main(renderPriorFindings(labeled));
   const results = [mainResult, ...subResults];
   if (!mainResult.synthesis) {
-    return { results, findings: subResults.flatMap((r) => r.findings), dismissed: [], reported: labeled.length };
+    return { results, findings: subFindings, dismissed: [], reported: labeled.length };
   }
   const merged = mergeSynthesis(labeled, mainResult.findings, mainResult.synthesis);
   return { results, ...merged, synthesis: mainResult.synthesis, reported: labeled.length };
@@ -840,9 +859,9 @@ export async function run(): Promise<void> {
       // per batch) instead of silently dropping everything past
       // max_diff_chars. Small diffs keep the exact single-diff prompt.
       const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
-      let diffBatches: string[];
+      let diffBatches: { diff: string; files: string[] }[];
       if (scopedDiff.length <= maxDiffChars) {
-        diffBatches = [scopedDiff];
+        diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
       } else {
         // Leaves room for the batch note so the agent's cut never lands in a patch.
         const plan = planDiffBatches(
@@ -852,11 +871,13 @@ export async function run(): Promise<void> {
           config.defaults.max_diff_batches ?? 3
         );
         const n = plan.batches.length;
-        diffBatches = plan.batches.map((batchFiles, i) =>
-          `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
-          scopeDiff(batchFiles, useParsed, 0)
-        );
-        if (diffBatches.length === 0) diffBatches = [scopedDiff];
+        diffBatches = plan.batches.map((batchFiles, i) => ({
+          files: batchFiles,
+          diff:
+            `# OpenReview batch note: batch ${i + 1} of ${n}. The PR's other changed files are reviewed in separate batches; judge only the files below.\n\n` +
+            scopeDiff(batchFiles, useParsed, 0),
+        }));
+        if (diffBatches.length === 0) diffBatches = [{ diff: scopedDiff, files: scopedFiles }];
         const reviewed = plan.batches.reduce((sum, b) => sum + b.length, 0);
         if (n > 1 || plan.leftOut.length > 0 || plan.oversized.length > 0) {
           const names = (list: string[]) =>
@@ -873,17 +894,30 @@ export async function run(): Promise<void> {
         `Review ${review.id}: ${scopedFiles.length}/${baseFiles.length} in-scope file(s) sent ` +
           `(${scopedDiff.length} chars)`
       );
-      // Cross-file context (issue #20): full files + call-site excerpts, budgeted.
-      const { block: contextBlock } = buildContextBlock({
-        repoRoot: process.cwd(),
-        scopedFiles,
-        contextFiles: review.context_files,
-        includeFullFiles:
-          prCodeOnDisk && (review.include_full_files ?? config.defaults.include_full_files ?? true),
-        maxContextChars:
-          review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
-        ignore: config.defaults.ignore ?? [],
-      }, repoIndex);
+      // Cross-file context (issue #20): selected evidence per batch, budgeted.
+      // A /review checkout without the PR head keeps the old no-full-files path
+      // (callers/context_files still allowed; stale changed files are not sent).
+      const contextMode = prCodeOnDisk ? resolveContextMode(review, config.defaults) : undefined;
+      const includeFullFiles = prCodeOnDisk && contextMode === "full";
+      const changedRanges = new Map<string, [number, number][]>();
+      for (const p of useParsed) {
+        changedRanges.set(p.file, parseHunkRanges(p.patch).map((r) => [r.start, r.end] as [number, number]));
+      }
+      // Build one context block per batch, not one for the whole review: a
+      // batch's agents should only pay for (and be distracted by) its files.
+      const contextBlocks = diffBatches.map((batch) =>
+        buildContextBlock({
+          repoRoot: process.cwd(),
+          scopedFiles: batch.files,
+          contextFiles: review.context_files,
+          includeFullFiles,
+          mode: contextMode,
+          changedRanges,
+          maxContextChars:
+            review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
+          ignore: config.defaults.ignore ?? [],
+        }, repoIndex).block
+      );
       type TaskResult = {
         findings: Finding[];
         usage: Usage;
@@ -1014,18 +1048,20 @@ export async function run(): Promise<void> {
           };
         };
         return async (priorFindings?: string) => {
-          const callBatch = (diff: string) =>
+          const callBatch = (i: number) =>
             runAgentWithFallback({
               agentName: a.name,
               providerName: a.provider,
               provider: p,
               instructions: a.instructions,
-              diff,
+              diff: diffBatches[i].diff,
               lang: config.defaults.lang ?? "en",
               keys,
               maxDiffChars: config.defaults.max_diff_chars ?? 80000,
               sessionId,
-              contextBlock,
+              // The synthesizer already gets the diff + findings; skipping the
+              // cross-file context keeps that second full pass slimmer.
+              contextBlock: priorFindings !== undefined ? undefined : contextBlocks[i],
               deadlineAt,
               priorFindings,
               // Validation duty sits with the subagents; the synthesizer
@@ -1048,7 +1084,7 @@ export async function run(): Promise<void> {
             legs: result.legs,
           });
           if (diffBatches.length === 1) {
-            return callBatch(diffBatches[0]).then(toTask).catch(failedTask);
+            return callBatch(0).then(toTask).catch(failedTask);
           }
           const parts: TaskResult[] = [];
           for (let i = 0; i < diffBatches.length; i++) {
@@ -1062,7 +1098,7 @@ export async function run(): Promise<void> {
               break;
             }
             try {
-              parts.push(toTask(await callBatch(diffBatches[i])));
+              parts.push(toTask(await callBatch(i)));
             } catch (e) {
               if (parts.length === 0) return failedTask(e);
               logWarning(
@@ -1091,6 +1127,7 @@ export async function run(): Promise<void> {
         subs: subTasks,
         synthesize,
         maxConcurrency,
+        dedupeSubFindings: review.verdict.deduplicate,
       });
       let findings = merged;
       if (synthesis) {

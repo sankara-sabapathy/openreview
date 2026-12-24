@@ -32,11 +32,32 @@ const SKIP_EXT = new Set([
   ".ico",
 ]);
 
+export type ContextMode = "auto" | "full" | "off";
+
+/** Resolve the effective context strategy. `context_mode` wins over the legacy
+ * `include_full_files` alias; with neither set, auto is the default. */
+export function resolveContextMode(
+  review: { context_mode?: ContextMode; include_full_files?: boolean },
+  defaults: { context_mode?: ContextMode; include_full_files?: boolean }
+): ContextMode {
+  if (review.context_mode) return review.context_mode;
+  if (defaults.context_mode) return defaults.context_mode;
+  if (review.include_full_files !== undefined) return review.include_full_files ? "full" : "auto";
+  if (defaults.include_full_files !== undefined) return defaults.include_full_files ? "full" : "auto";
+  return "auto";
+}
+
 export type ContextInput = {
   repoRoot: string;
   scopedFiles: string[]; // changed, in-scope files for this review
   contextFiles: string[]; // extra globs from review config
   includeFullFiles: boolean;
+  /** When omitted, includeFullFiles keeps its pre-auto meaning (true=full,
+   * false=no changed-file content). Main/bench always pass a resolved mode. */
+  mode?: ContextMode;
+  /** New-file hunk line ranges per changed file (inclusive, 1-based), used by
+   * auto mode to keep only enclosing functions/blocks around the change. */
+  changedRanges?: ReadonlyMap<string, ReadonlyArray<readonly [number, number]>>;
   maxContextChars: number;
   ignore: string[];
 };
@@ -354,8 +375,162 @@ function readCached(index: RepoIndex | undefined, root: string, rel: string, cap
  * on excerpts that were actually found. */
 export const MAX_CALLER_SCAN_BYTES = 2_000_000;
 
+/** First pass for the legacy task only: keep auto excerpts bounded. */
+const MAX_EXCERPT_LINES = 160;
+const EXCERPT_HEADER_LINES = 20;
+
+function indentOf(line: string): number {
+  const ws = /^[\t ]*/.exec(line)?.[0] ?? "";
+  return ws.replace(/\t/g, "  ").length;
+}
+
+function isDefinitionLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return false;
+  return (
+    /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum)\b/.test(t) ||
+    /^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/.test(t) ||
+    /^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/.test(t) ||
+    /^class\s+[A-Za-z_]\w*/.test(t) ||
+    /^func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(/.test(t) ||
+    /^(?:(?:public|private|protected|static|final|abstract|synchronized)\s+)+(?:[\w<>\[\],.?]+\s+)+[A-Za-z_$][\w$]*\s*\(/.test(t)
+  );
+}
+
+function braceDelta(line: string): number {
+  let d = 0;
+  for (const ch of line) {
+    if (ch === "{") d++;
+    else if (ch === "}") d--;
+  }
+  return d;
+}
+
+/** Expand a changed hunk to the function/class/block that encloses it. This is
+ * heuristic (no parser dependency): nearest definition above with compatible
+ * indentation, then brace matching or indentation to its end; fallback is a
+ * small ±8-line window. Context only, never used for grounding findings. */
+function enclosingRange(lines: string[], start: number, end: number): [number, number] {
+  const s = Math.max(1, Math.min(start, lines.length));
+  const e = Math.max(s, Math.min(end, lines.length));
+  const targetIndent = indentOf(lines[s - 1] ?? "");
+  let def = -1;
+  let defIndent = 0;
+  for (let i = s - 1; i >= 0 && i >= s - 1 - 80; i--) {
+    if (!isDefinitionLine(lines[i])) continue;
+    const ind = indentOf(lines[i]);
+    // A container definition must be shallower than the changed body; the
+    // changed line itself may be the declaration (e.g. editing a signature).
+    if (i === s - 1 || ind < targetIndent) {
+      def = i;
+      defIndent = ind;
+      break;
+    }
+  }
+  let from: number;
+  let to: number;
+  if (def < 0) {
+    from = Math.max(0, s - 1 - 8);
+    to = Math.min(lines.length - 1, e - 1 + 8);
+  } else {
+    from = def;
+    const pyLike = /^\s*(?:async\s+)?def\s|^\s*class\s+[A-Za-z_]\w*\s*:/.test(lines[def]);
+    if (pyLike) {
+      to = def;
+      for (let i = def + 1; i < lines.length; i++) {
+        if (!lines[i].trim()) {
+          to = i;
+          continue;
+        }
+        if (indentOf(lines[i]) <= defIndent) break;
+        to = i;
+      }
+    } else {
+      let depth = 0;
+      let seen = false;
+      to = def;
+      for (let i = def; i < lines.length && i < def + MAX_EXCERPT_LINES; i++) {
+        const d = braceDelta(lines[i]);
+        if (d > 0) seen = true;
+        depth = Math.max(0, depth + d);
+        to = i;
+        if (seen && depth === 0) break;
+      }
+      if (!seen) to = Math.min(lines.length - 1, Math.max(e - 1, def + 8));
+    }
+    to = Math.max(to, e - 1);
+  }
+  if (to - from + 1 > MAX_EXCERPT_LINES) {
+    from = Math.max(from, Math.min(s - 1 - 20, to - MAX_EXCERPT_LINES + 1));
+    to = Math.min(to, from + MAX_EXCERPT_LINES - 1);
+  }
+  return [from + 1, to + 1];
+}
+
+/** Render line-numbered context around changed ranges, excluding lines already
+ * in the diff hunks (the diff is sent separately, so repeating them is waste).
+ * Overlapping blocks are merged; a short file header (imports/types) is kept
+ * when the first block starts well below it. Returns null when there are no
+ * usable ranges, and "" when every enclosing line is already covered by a hunk. */
+function renderChangeExcerpts(
+  content: string,
+  ranges: ReadonlyArray<readonly [number, number]> | undefined
+): string | null {
+  if (!ranges || ranges.length === 0) return null;
+  const lines = content.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length === 0) return "";
+  const valid = ranges
+    .filter((r) => r.length === 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]))
+    .map(([a, b]) => [Math.max(1, Math.min(a, lines.length)), Math.max(1, Math.min(b, lines.length))] as [number, number])
+    .filter(([a, b]) => a <= b)
+    .sort((x, y) => x[0] - y[0]);
+  if (valid.length === 0) return null;
+  const covered: [number, number][] = [];
+  for (const r of valid) {
+    const last = covered[covered.length - 1];
+    if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+    else covered.push([r[0], r[1]]);
+  }
+  const isCovered = (n: number) => covered.some(([a, b]) => n >= a && n <= b);
+  const selected = valid
+    .map(([a, b]) => enclosingRange(lines, a, b))
+    .sort((x, y) => x[0] - y[0]);
+  if (selected[0][0] > EXCERPT_HEADER_LINES + 2) {
+    selected.unshift([1, Math.min(EXCERPT_HEADER_LINES, lines.length)] as [number, number]);
+  }
+  const merged: [number, number][] = [];
+  for (const r of selected) {
+    const last = merged[merged.length - 1];
+    if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+    else merged.push([r[0], r[1]]);
+  }
+  const out: string[] = [];
+  for (const [a, b] of merged) {
+    let start = -1;
+    let end = -1;
+    const flush = () => {
+      if (start < 0) return;
+      out.push(`--- lines ${start}-${end} ---`);
+      for (let i = start; i <= end; i++) out.push(`${i}: ${lines[i - 1]}`);
+      start = -1;
+      end = -1;
+    };
+    for (let i = a; i <= b; i++) {
+      if (isCovered(i)) {
+        flush();
+        continue;
+      }
+      if (start < 0) start = i;
+      end = i;
+    }
+    flush();
+  }
+  return out.join("\n");
+}
+
 /**
- * Build a <context> block: full changed files + extra globs + call-site
+ * Build a <context> block: changed-file evidence + extra globs + call-site
  * excerpts for top-level symbols defined in changed files. Bounded by budget.
  *
  * Pass a RepoIndex built once per run to share the walk + reads across
@@ -364,6 +539,12 @@ export const MAX_CALLER_SCAN_BYTES = 2_000_000;
  */
 export function buildContextBlock(input: ContextInput, repoIndex?: RepoIndex): { block: string; stats: string } {
   const budget = input.maxContextChars;
+  const mode = input.mode;
+  if (mode === "off") {
+    const stats = "context: disabled (context_mode=off)";
+    logInfo(stats);
+    return { block: "", stats };
+  }
   if (budget <= 0) {
     const stats = "context: disabled (max_context_chars <= 0)";
     logInfo(stats);
@@ -393,34 +574,52 @@ export function buildContextBlock(input: ContextInput, repoIndex?: RepoIndex): {
   };
   const pushed = new Set<string>(); // files actually in the prompt (differs from read set)
 
+  const auto = mode === "auto";
+  const full = mode === "full" || (mode === undefined && input.includeFullFiles);
   let fullCount = 0;
+  let excerptCount = 0;
   let extraCount = 0;
   let callerCount = 0;
   const warnings: string[] = [];
 
-  // 1. Full content of changed in-scope files. A shared index built for
-  // another root must not serve its cache here (both are exported): verify
-  // first, fall back to direct reads on mismatch (dogfood on #74).
+  // 1. Changed in-scope files. A shared index built for another root must not
+  // serve its cache here (both are exported): verify first, fall back to
+  // direct reads on mismatch (dogfood on #74). Auto mode sends only excerpts
+  // around changed hunks (plus a short header); full mode sends whole files.
   const indexUsable =
     !!repoIndex && path.resolve(repoIndex.root) === path.resolve(input.repoRoot);
   if (repoIndex && !indexUsable)
     logWarning("context: shared index root mismatch, rebuilt privately");
   const changedContents = new Map<string, string>();
-  if (input.includeFullFiles) {
-    for (const f of input.scopedFiles) {
-      const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
-      if (content === null) continue;
-      changedContents.set(f, content);
-      if (push(`--- full file: ${f} ---\n${content}`)) {
-        fullCount++;
+  for (const f of input.scopedFiles) {
+    const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
+    if (content === null) continue;
+    changedContents.set(f, content);
+    if (!auto && !full) continue;
+    if (auto) {
+      const excerpts = renderChangeExcerpts(content, input.changedRanges?.get(f));
+      const fullBlock = `--- full file: ${f} ---\n${content}`;
+      const excerptBlock = excerpts === null ? null : `--- changed excerpts: ${f} ---\n${excerpts}`;
+      // Auto never sends more than full mode would: when hunk ranges are
+      // missing or the excerpt is not materially smaller (tiny files), send the
+      // whole file instead of a line-numbered re-rendering of nearly all of it.
+      if (excerpts === "") {
+        // The diff already covers every enclosing line; nothing outside the
+        // hunks to add. Still mark it pushed so not treated as a caller file.
+        pushed.add(f);
+      } else if (excerptBlock === null || excerptBlock.length >= fullBlock.length) {
+        if (push(fullBlock)) {
+          fullCount++;
+          pushed.add(f);
+        } else break;
+      } else if (push(excerptBlock)) {
+        excerptCount++;
         pushed.add(f);
       } else break;
-    }
-  } else {
-    for (const f of input.scopedFiles) {
-      const content = readCached(indexUsable ? repoIndex : undefined, input.repoRoot, f, 12000);
-      if (content !== null) changedContents.set(f, content);
-    }
+    } else if (push(`--- full file: ${f} ---\n${content}`)) {
+      fullCount++;
+      pushed.add(f);
+    } else break;
   }
 
   // Defined names across all changed files, computed once: the caller scan
@@ -530,7 +729,9 @@ export function buildContextBlock(input: ContextInput, repoIndex?: RepoIndex): {
     }
   }
 
-  let stats = `context: ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`;
+  let stats = auto
+    ? `context(auto): ${excerptCount} excerpt(s), ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`
+    : `context: ${fullCount} full files, ${extraCount} extra files, ${callerCount} caller excerpts, ${used}/${budget} chars`;
   if (definedNames.length > 0)
     stats += `; scanned ~${Math.round(scannedBytes / 1024)}KB/${Math.round(MAX_CALLER_SCAN_BYTES / 1024)}KB`;
   if (warnings.length > 0) {

@@ -31,8 +31,8 @@ import {
   type Usage,
 } from "./providers.js";
 import type { Synthesis } from "./synthesis.js";
-import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff } from "./reviewer.js";
-import { buildContextBlock, buildRepoIndex } from "./context.js";
+import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges } from "./reviewer.js";
+import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { loadConfig, runReviewAgents } from "./main.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
@@ -99,11 +99,18 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const scopedFiles = inScope.filter((f) => matchesAny(f, review.if_paths));
     if (scopedFiles.length === 0) continue;
     const scopedDiff = scopeDiff(scopedFiles, parsed, inScope.length);
+    const contextMode = resolveContextMode(review, config.defaults);
+    const changedRanges = new Map<string, [number, number][]>();
+    for (const p of parsed) {
+      changedRanges.set(p.file, parseHunkRanges(p.patch).map((r) => [r.start, r.end] as [number, number]));
+    }
     const { block: contextBlock } = buildContextBlock({
       repoRoot,
       scopedFiles,
       contextFiles: review.context_files,
-      includeFullFiles: review.include_full_files ?? config.defaults.include_full_files ?? true,
+      includeFullFiles: contextMode === "full",
+      mode: contextMode,
+      changedRanges,
       maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
       ignore,
     }, repoIndex);
@@ -146,6 +153,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       subs: subTasks,
       synthesize,
       maxConcurrency: config.defaults.max_concurrency ?? 4,
+      dedupeSubFindings: review.verdict.deduplicate,
     });
     let fs = merged;
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);
@@ -161,7 +169,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       return {
         review: review.id, agent: a.name, provider: a.provider, model: r.model,
         role: i === 0 ? "main" as const : "subagent" as const,
-        synthesis: synthesize && i === 0,
+        synthesis: synthesize && i === 0 && results[0]?.synthesis !== undefined,
         outcome: r.outcome, seconds: r.seconds, attempts: r.attempts, usage: r.usage,
         ...(r.error ? { error: r.error } : {}),
       };

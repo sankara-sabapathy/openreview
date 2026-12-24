@@ -225,6 +225,52 @@ describe("runReviewAgents", () => {
     assert.equal(out.results.length, 2);
   });
 
+  it("no subagent findings: skips synthesis and runs main as a plain reviewer", async () => {
+    let prior: string | undefined | null = null;
+    const out = await runReviewAgents<R>({
+      main: async (p) => {
+        prior = p;
+        return { name: "main", findings: [f({ agent: "main", comment: "lead catch" })] };
+      },
+      subs: [async () => ({ name: "a", findings: [] })],
+      synthesize: true,
+      maxConcurrency: 2,
+    });
+    assert.equal(prior, undefined);
+    assert.equal(out.synthesis, undefined);
+    assert.equal(out.reported, 0);
+    assert.deepEqual(out.results.map((r) => r.name), ["main", "a"]);
+    assert.deepEqual(out.findings.map((x) => [x.comment, x.agent]), [["lead catch", "main"]]);
+  });
+
+  it("dedupes subagent findings before synthesis and keeps both agents attributed", async () => {
+    let seen = "";
+    const out = await runReviewAgents<R>({
+      main: async (prior) => {
+        seen = prior ?? "";
+        return {
+          name: "main",
+          findings: [f({ agent: "main", comment: "same bug" })],
+          synthesis: synth({ summary: "S", sources: [["F1"]] }),
+        };
+      },
+      subs: [
+        async () => ({ name: "a", findings: [f({ agent: "a", provider: "p1", comment: "same bug" })] }),
+        async () => ({ name: "b", findings: [f({ agent: "b", provider: "p2", comment: "same bug" })] }),
+      ],
+      synthesize: true,
+      maxConcurrency: 2,
+      dedupeSubFindings: true,
+    });
+    const priorLines = seen.split("\n").filter((l) => l.startsWith("{"));
+    assert.equal(priorLines.length, 1);
+    assert.equal(JSON.parse(priorLines[0]).id, "F1");
+    assert.equal(out.findings.length, 1);
+    assert.equal(out.findings[0].agent, "a+b");
+    assert.deepEqual(out.findings[0].voters, ["p1", "p2"]);
+    assert.equal(out.reported, 1);
+  });
+
   it("parallel: main gets no prior findings and runs alongside the subagents", async () => {
     let prior: string | undefined = "unset";
     let inFlight = 0;
