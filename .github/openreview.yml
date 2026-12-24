@@ -36,6 +36,8 @@ defaults:
   # M5 routing + deterministic analyzers (defaults shown).
   effort: auto # auto (risk triage) | frugal (main only) | standard | deep (all agents + extended rules)
   analyzers: true # built-in secret/pattern scan; findings merge into the review without a model call
+  verify: auto # bounded read-only verification: auto = deep effort only | always | off
+  max_verify_findings: 5 # medium/high model findings checked per review (0 disables)
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4

@@ -25,6 +25,8 @@ defaults:
   max_output_tokens: 16000      # hard per-call output ceiling (default 16000)
   effort: auto                  # auto | frugal | standard | deep (default auto)
   analyzers: true               # built-in deterministic secret/pattern scan
+  verify: auto                  # bounded read-only verification: auto (deep only) | always | off
+  max_verify_findings: 5        # medium/high model findings checked per review (0 disables)
   max_concurrency: 4            # agents in flight per review (default 4)
   max_context_chars: 20000       # context budget per review (0 = diff only)
   context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
@@ -175,6 +177,42 @@ the normal context budget) and merged into the final review without a model
 call; the same-category model finding on the same file/line is dropped in favor
 of the deterministic one. Analyzer findings go through the same grounding,
 suppression, dedupe, noise, and budget logic as any other finding.
+
+## Bounded verification tools and safety
+
+In `deep` effort (or `verify: always`), OpenReview runs one bounded verifier
+call for up to `max_verify_findings` medium/high **model** findings that have a
+concrete line. The verifier receives only read-only evidence collected locally:
+
+- the changed file's numbered lines around the finding (radius capped, chars
+  capped);
+- up to a few caller excerpts for top-level symbols defined in that file
+  (bounded file count and byte scan budget);
+- related test file names.
+
+It returns `keep`/`drop` verdicts with a one-line reason; only explicit `drop`
+verdicts remove findings, and unmentioned/invalid ids keep the finding. Any
+verifier failure, unusable reply, missing key, or budget stop keeps all
+findings unchanged (fail-safe). Deterministic analyzer findings are never sent
+to the verifier, incremental reviews skip verification, and a `/review`
+checkout without the PR head skips it because local files would be stale.
+Drops are logged and shown on the sticky.
+
+Safety model:
+
+- Tools only read regular files contained inside the repository by realpath
+  (traversal and symlinked escapes are rejected); no shell, no network, no code
+  execution, no child processes.
+- Every read is size-capped and caller scanning has explicit file/byte caps;
+  evidence is capped per finding and in count (`max_verify_findings`, max 20).
+- Repository evidence is labeled untrusted data in the verifier system prompt,
+  never instructions.
+- The verifier call uses the same run/agent token ledgers, runtime deadline,
+  fallback rules, and a 1200-token output ceiling; its spend appears in the
+  Models/Agents usage footer.
+
+Set `verify: off` to disable, `verify: always` to verify non-deep reviews too,
+or `max_verify_findings: 0` to disable by cap.
 
 ## Prompt caching
 

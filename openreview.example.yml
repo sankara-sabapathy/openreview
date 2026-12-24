@@ -23,6 +23,8 @@ defaults:
   max_output_tokens: 16000 # hard per-call output ceiling; clamps extra_body.max_tokens
   effort: auto # auto (triage risk) | frugal (main only) | standard | deep (all agents + extended analyzers)
   analyzers: true # built-in deterministic secret/pattern scan merged into the review
+  verify: auto # bounded read-only verification: auto = deep effort only | always | off
+  max_verify_findings: 5 # medium/high model findings checked per review (0 disables)
   max_concurrency: 4 # agents in flight per review (1-32)
 
 providers:

@@ -22,6 +22,7 @@ import { type OpenReviewConfig } from "./config.js";
 import {
   resolveKeysFromEnv,
   runAgentWithFallback,
+  runTextAgentWithFallback,
   resolveDottedProvider,
   assertProviderRefs,
   AgentFailedError,
@@ -38,6 +39,8 @@ import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context
 import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
 import { planEffort, agentSignature } from "./routing.js";
 import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
+import { collectFindingEvidence } from "./tools.js";
+import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 import {
   parseCase, scoreCase, totals, renderReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -49,7 +52,7 @@ type AgentRecord = {
   provider: string;
   model: string;
   /** "main" is the synthesizer in synthesize mode, or a peer in parallel mode. */
-  role: "main" | "subagent";
+  role: "main" | "subagent" | "verifier";
   synthesis: boolean;
   outcome: AgentOutcome;
   seconds: number;
@@ -238,6 +241,53 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       min_confidence: review.min_confidence ?? config.defaults.min_confidence,
       max_findings: review.max_findings ?? config.defaults.max_findings,
     })).visible;
+    // Same bounded verification as production (auto = deep effort only).
+    const verifyMode = config.defaults.verify ?? "auto";
+    const maxVerify = config.defaults.max_verify_findings ?? 5;
+    const shouldVerify =
+      verifyMode !== "off" &&
+      (verifyMode === "always" || effortPlan.effort === "deep") &&
+      maxVerify > 0;
+    if (shouldVerify) {
+      const targets = selectVerificationTargets(fs, maxVerify);
+      if (targets.length > 0) {
+        const evidence = targets.map((t) =>
+          collectFindingEvidence(repoRoot, repoIndex.files, t.finding, t.id, {
+            readRadius: 10, maxReadChars: 1200, maxScanFiles: 80, maxScanBytes: 120_000, maxCallers: 2, maxTests: 3,
+          })
+        );
+        const prompt = buildVerifierPrompt(evidence);
+        try {
+          const provider = providerFor(review.main);
+          const r = await runTextAgentWithFallback({
+            agentName: `${review.id}:verifier`,
+            providerName: review.main.provider,
+            provider,
+            system: prompt.system,
+            user: prompt.user,
+            keys,
+            sessionId,
+            deadlineAt,
+            runBudget,
+            agentBudget: createTokenBudget(maxTokensPerAgent),
+            maxOutputTokens: Math.min(maxOutputTokens, 1200),
+          });
+          if (r.attempts > 0 || r.usage) {
+            agents.push({
+              review: review.id, agent: `${review.id}:verifier`, provider: review.main.provider,
+              model: r.model, role: "verifier", synthesis: false, outcome: r.outcome,
+              seconds: r.seconds, attempts: r.attempts, usage: r.usage,
+            });
+          }
+          if (r.outcome === "ok" && r.text.trim()) {
+            const applied = applyVerifierVerdicts(fs, targets, parseVerifierVerdicts(r.text));
+            fs = applied.findings;
+          }
+        } catch {
+          // Fail-safe: keep every finding when verification fails.
+        }
+      }
+    }
     findings.push(...fs);
     const defs = [mainDef, ...subDefs];
     agents.push(...defs.map((a, i) => {
