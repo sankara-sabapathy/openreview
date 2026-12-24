@@ -31,6 +31,8 @@
         "max_context_chars": { "type": "integer", "minimum": 0 },
         "effort": { "enum": ["auto", "frugal", "standard", "deep"], "default": "auto", "description": "Deterministic effort routing: auto triages risk from paths/diff size; frugal = main-only, standard = configured agents, deep = all agents + extended analyzer rules." },
         "analyzers": { "type": "boolean", "default": true, "description": "Run built-in deterministic analyzer rules (secrets/pattern scan) and merge exact findings into the review." },
+        "verify": { "enum": ["auto", "always", "off"], "default": "auto", "description": "Bounded read-only finding verification: auto = deep effort only, always = whenever findings exist (model findings only), off = never." },
+        "max_verify_findings": { "type": "integer", "minimum": 0, "maximum": 20, "default": 5, "description": "Maximum medium/high model findings sent to the verifier call per review." },
         "context_mode": { "enum": ["auto", "full", "off"], "description": "How changed files are supplied as context: auto = enclosing-function/hunk excerpts (default), full = whole changed files, off = no context block." },
         "include_full_files": { "type": "boolean", "description": "Legacy alias for context_mode: true => full, false => auto when context_mode is not set." },
         "profile": { "enum": ["quiet", "balanced", "assertive"] },

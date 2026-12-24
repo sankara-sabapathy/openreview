@@ -39,6 +39,8 @@ import { authorizeTrigger } from "./authorize.js";
 import { labelFindings, renderPriorFindings, mergeSynthesis, type Synthesis } from "./synthesis.js";
 import { planEffort, agentSignature, reviewSignature } from "./routing.js";
 import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
+import { collectFindingEvidence } from "./tools.js";
+import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 
 const CONFIG_CANDIDATES = [
   ".github/openreview.yml",
@@ -892,6 +894,7 @@ export async function run(): Promise<void> {
     const incIgnore = config.defaults.ignore ?? [];
     const seenReviewSignatures = new Set<string>();
     const routingNotes: string[] = [];
+    const verificationNotes: string[] = [];
     for (const review of config.reviews) {
       // Duplicate review definitions (same scope/agents/settings) would redo
       // identical model work; skip the later copy and say so.
@@ -1401,6 +1404,95 @@ export async function run(): Promise<void> {
             `(profile=${review.profile ?? config.defaults.profile}, min_confidence=${noise.min_confidence}, max_findings=${noise.max_findings})`
         );
       }
+      // M6 bounded verification: one read-only-evidence verifier call for a
+      // capped set of medium/high model findings (auto = deep effort only).
+      // Never verifies deterministic analyzer findings, incremental runs, or
+      // a checkout without the PR head. Any failure keeps every finding.
+      const verificationSpends: AgentSpend[] = [];
+      const verifyMode = config.defaults.verify ?? "auto";
+      const maxVerify = config.defaults.max_verify_findings ?? 5;
+      const shouldVerify =
+        prCodeOnDisk &&
+        !incActive &&
+        verifyMode !== "off" &&
+        (verifyMode === "always" || effortPlan.effort === "deep") &&
+        maxVerify > 0;
+      if (shouldVerify) {
+        const targets = selectVerificationTargets(findings, maxVerify);
+        if (targets.length > 0) {
+          let providerDef = config.providers[review.main.provider];
+          if (!providerDef && review.main.provider.includes(".")) {
+            providerDef = resolveDottedProvider(config.providers, review.main.provider).config;
+          }
+          if (providerDef) {
+            const repoFiles = repoIndex.files;
+            const evidence = targets.map((t) =>
+              collectFindingEvidence(process.cwd(), repoFiles, t.finding, t.id, {
+                readRadius: 10,
+                maxReadChars: 1200,
+                maxScanFiles: 80,
+                maxScanBytes: 120_000,
+                maxCallers: 2,
+                maxTests: 3,
+              })
+            );
+            const prompt = buildVerifierPrompt(evidence);
+            try {
+              const r = await runTextAgentWithFallback({
+                agentName: `${review.id}:verifier`,
+                providerName: review.main.provider,
+                provider: providerDef,
+                system: prompt.system,
+                user: prompt.user,
+                keys,
+                sessionId,
+                deadlineAt,
+                runBudget,
+                agentBudget: createTokenBudget(maxTokensPerAgent),
+                maxOutputTokens: Math.min(maxOutputTokens, 1200),
+              });
+              if (r.attempts > 0 || r.usage) {
+                verificationSpends.push({
+                  agent: `${review.id}:verifier`,
+                  model: r.model,
+                  usage: r.usage,
+                  seconds: r.seconds,
+                  attempts: r.attempts,
+                  startedAt: r.startedAt,
+                  endedAt: r.endedAt,
+                });
+              }
+              if (r.outcome === "ok" && r.text.trim()) {
+                const verdicts = parseVerifierVerdicts(r.text);
+                const applied = applyVerifierVerdicts(findings, targets, verdicts);
+                if (applied.dropped.length > 0) {
+                  findings = applied.findings;
+                  logInfo(
+                    `Review ${review.id}: verifier dropped ${applied.dropped.length} finding(s): ` +
+                      applied.dropped
+                        .map((d) => `${d.finding.file}:${d.finding.line ?? "?"} — ${d.reason}`)
+                        .join("; ")
+                  );
+                  verificationNotes.push(
+                    `> 🔎 \`${review.id}\`: verifier dropped ${applied.dropped.length} finding(s): ` +
+                      applied.dropped
+                        .map((d) => `\`${d.finding.file}:${d.finding.line ?? "?"}\` (${d.reason})`)
+                        .join("; ")
+                  );
+                } else {
+                  logInfo(`Review ${review.id}: verifier kept all ${targets.length} checked finding(s).`);
+                }
+              } else {
+                logWarning(`Review ${review.id}: verifier returned no usable verdict; keeping all findings.`);
+              }
+            } catch (e) {
+              logWarning(
+                `Review ${review.id}: verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
+              );
+            }
+          }
+        }
+      }
       // Incremental validation (issue #18): link this round's findings back
       // to the carried priors. Fixed findings neither show nor vote;
       // still-open and new findings vote as usual. Unmatched priors stay
@@ -1503,39 +1595,42 @@ export async function run(): Promise<void> {
           seconds: r.seconds,
           fallback: describeFallback(r.legs),
         })),
-        usage: results
-          // Every agent that started an attempt is accounted for (issue #52):
-          // failed agents carry their spend on the error, so only agents that
-          // never started (no key, no budget left) are absent — and those are
-          // named separately in the skipped-key warning below.
-          .filter((r) => r.attempts > 0)
-          .flatMap((r) =>
-            // A fallback chain spent on every model it tried (issue #101):
-            // one record per leg so the Models footer names each of them.
-            r.legs && r.legs.length > 1
-              ? r.legs
-                  .filter((l) => l.attempts > 0)
-                  .map((l) => ({
+        usage: [
+          ...results
+            // Every agent that started an attempt is accounted for (issue #52):
+            // failed agents carry their spend on the error, so only agents that
+            // never started (no key, no budget left) are absent — and those are
+            // named separately in the skipped-key warning below.
+            .filter((r) => r.attempts > 0)
+            .flatMap((r) => {
+              // A fallback chain spent on every model it tried (issue #101):
+              // one record per leg so the Models footer names each of them.
+              return r.legs && r.legs.length > 1
+                ? r.legs
+                    .filter((l) => l.attempts > 0)
+                    .map((l) => ({
+                      agent: r.agent,
+                      model: l.model,
+                      usage: l.usage,
+                      seconds: l.seconds,
+                      attempts: l.attempts,
+                      startedAt: l.startedAt,
+                      endedAt: l.endedAt,
+                    }))
+                : [{
                     agent: r.agent,
-                    model: l.model,
-                    usage: l.usage,
-                    seconds: l.seconds,
-                    attempts: l.attempts,
-                    startedAt: l.startedAt,
-                    endedAt: l.endedAt,
-                  }))
-              : [{
-                  agent: r.agent,
-                  // Resolved model travels with the result: dotted refs
-                  // (`opencode.flash`) have no top-level entry to look up (issue #67).
-                  model: r.model,
-                  usage: r.usage,
-                  seconds: r.seconds,
-                  attempts: r.attempts,
-                  startedAt: r.startedAt,
-                  endedAt: r.endedAt,
-                }]
-          ),
+                    // Resolved model travels with the result: dotted refs
+                    // (`opencode.flash`) have no top-level entry to look up (issue #67).
+                    model: r.model,
+                    usage: r.usage,
+                    seconds: r.seconds,
+                    attempts: r.attempts,
+                    startedAt: r.startedAt,
+                    endedAt: r.endedAt,
+                  }];
+            }),
+          ...verificationSpends,
+        ],
         carried: carried.length > 0 ? carried : undefined,
         ledger,
       });
@@ -1638,6 +1733,9 @@ export async function run(): Promise<void> {
     }
     if (routingNotes.length > 0) {
       extras.push(`\n\n${routingNotes.join("\n>\n")}`);
+    }
+    if (verificationNotes.length > 0) {
+      extras.push(`\n\n${verificationNotes.join("\n>\n")}`);
     }
     if (diffCoverage.length > 0) {
       extras.push(

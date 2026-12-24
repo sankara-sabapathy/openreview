@@ -605,6 +605,10 @@ export const OpenReviewConfig = z.object({
       // Built-in deterministic secret/pattern scan; findings are exact
       // file:line evidence and also merged into the review (no model call).
       analyzers: z.boolean().default(true),
+      // M6 bounded verification: auto = deep effort only, always = any effort
+      // with findings, off = never. Max medium/high model findings verified.
+      verify: z.enum(["auto", "always", "off"]).default("auto"),
+      max_verify_findings: z.number().int().min(0).max(20).default(5),
       // Max agents in flight per review. Unbounded fan-out rate-limits small
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),
