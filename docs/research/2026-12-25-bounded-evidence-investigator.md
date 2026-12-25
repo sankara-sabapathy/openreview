@@ -21,6 +21,9 @@ escalation reduced precision rather than improving it
 (`benchmark/reports/2026-12-25-escalation-ab.md`). More model calls alone did
 not buy precision; **external, cited evidence** is the missing ingredient.
 
+Several 2026 references are recent preprints; treat their effect sizes as
+provisional until replicated.
+
 ## Evidence map
 
 ### Simple staged pipelines are strong baselines

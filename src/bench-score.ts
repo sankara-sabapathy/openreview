@@ -285,7 +285,8 @@ export function renderReport(scores: CaseScore[], t: Totals, notes: string[] = [
     ...rows,
     "",
     `**Precision ${pct(t.precision)}** (${t.tp}/${t.tp + t.fp}) · **Recall ${pct(t.recall)}** (${t.tp}/${t.bugs}) · F1 ${pct(t.f1)}`,
-    `**High-severity recall ${pct(t.highRecall)}** (${t.highTp}/${t.highBugs}) · ${t.cases} cases, ${t.findings} findings, ${t.duplicates} duplicate(s) not counted, ${t.cleanCaseFalsePositives} false positive(s) on clean cases.`,
+    ...(t.highBugs > 0 ? [`**High-severity recall ${pct(t.highRecall)}** (${t.highTp}/${t.highBugs})`] : []),
+    `${t.cases} cases, ${t.findings} findings, ${t.duplicates} duplicate(s) not counted, ${t.cleanCaseFalsePositives} false positive(s) on clean cases.`,
   ];
   const usageScores = scores.filter((s) => s.usage && s.usage.calls > 0);
   if (usageScores.length > 0) {
@@ -391,7 +392,9 @@ export function compareReport(base: BenchRunSummary, curr: BenchRunSummary): str
     ["FN", String(b.fn), String(c.fn), intDelta(b.fn, c.fn)],
     ["Precision", pctVal(b.precision), pctVal(c.precision), ppDelta(b.precision, c.precision)],
     ["Recall", pctVal(b.recall), pctVal(c.recall), ppDelta(b.recall, c.recall)],
-    ["High-sev recall", pctVal(b.highRecall), pctVal(c.highRecall), ppDelta(b.highRecall, c.highRecall)],
+    ...(b.highBugs > 0 || c.highBugs > 0
+      ? ([["High-sev recall", pctVal(b.highRecall), pctVal(c.highRecall), ppDelta(b.highRecall, c.highRecall)]] as [string, string, string, string][])
+      : []),
     ["F1", pctVal(b.f1), pctVal(c.f1), ppDelta(b.f1, c.f1)],
     ["Tokens", tok(bt ? bt.in + bt.out : null), tok(ct ? ct.in + ct.out : null), tokDelta(bt ? bt.in + bt.out : null, ct ? ct.in + ct.out : null)],
     ["Tokens / TP", tok(tokensPerTp(b)), tok(tokensPerTp(c)), tokDelta(tokensPerTp(b), tokensPerTp(c))],
