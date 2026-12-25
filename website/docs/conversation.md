@@ -33,14 +33,15 @@ its code reaches `main`, never from the PR branch.
 
 ## Feedback signal
 
-Every published review also logs a structured reaction summary:
+Every published review also collects structured feedback from its own
+comments: reactions on the sticky/answer comments, reactions on inline review
+comments, and human reply counts. It logs a rollup, sets the compact
+`feedback` action output, and appends a Markdown summary table to the Actions
+step summary.
 
-```text
-Feedback signals: {"+1":2,"-1":1} across 2 bot comment(s).
-```
-
-Reactions on the bot's own PR comments (the sticky and its answers) are
-aggregated per comment and in total. It is read-only signal collection:
-nothing about the verdict changes. It exists so a future rollup (issue
-#43) can measure which findings humans confirm or reject. What is stored
-today is only these counts in the run log.
+This is read-only signal collection: nothing about the verdict changes. Inline
+comments with net-negative reactions produce advisory suppression regex
+suggestions for `.github/openreview-memory.yml`; operators review and commit
+accepted patterns themselves. For cross-run analysis, store the `feedback`
+outputs as JSON artifacts and aggregate them with the feedback rollup CLI
+(see [configuration](configuration#feedback-rollup-and-repo-memory)).
