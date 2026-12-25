@@ -33,7 +33,7 @@ describe("escalation decision (R6)", () => {
     });
   });
 
-  it("escalates high-risk and verification failures only when those triggers are enabled", () => {
+  it("escalates high-risk only when that trigger is enabled", () => {
     const risk = decideEscalation(cfg, { risk: "high", findings: [], analyzerFindings: [] });
     assert.equal(risk.escalate, true);
     assert.deepEqual(risk.triggers, ["high-risk"]);
@@ -43,15 +43,6 @@ describe("escalation decision (R6)", () => {
       { risk: "high", findings: [], analyzerFindings: [] }
     );
     assert.equal(noRisk.escalate, false);
-
-    const verify = decideEscalation(cfg, {
-      risk: "low",
-      findings: [],
-      analyzerFindings: [],
-      verificationFailed: true,
-    });
-    assert.deepEqual(verify.triggers, ["verification-failed"]);
-    assert.match(verify.reasons[0], /verifier failed/);
   });
 
   it("escalates low-confidence model findings and ignores deterministic analyzers", () => {

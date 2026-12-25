@@ -64,7 +64,7 @@ reviews:
     if_paths: ["**"] # which files this review SEES (the diff is scoped to these, too)
     main_mode: synthesize # default: main runs after the subagents and merges their findings; `parallel` = main is one more reviewer
     # effort: auto # per-review override: auto | frugal | standard | deep
-    # escalation: { to: go, triggers: [high-risk, low-confidence] } # per-review overlay
+    # escalation: { to: go, triggers: [high-risk, low-confidence] } # per-review override (replaces defaults object)
     # incremental: false # default: on synchronize, review head-vs-last-reviewed-SHA and
     # carry prior findings for fix validation (see multi-review); /review always runs full
     # suggest_fixes: false # default true: agents attach full replacement lines, rendered

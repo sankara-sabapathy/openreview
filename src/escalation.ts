@@ -22,8 +22,6 @@ export type EscalationInput = {
   findings: Finding[];
   /** Current deterministic analyzer findings considered for the trigger. */
   analyzerFindings: Finding[];
-  /** True when the configured verifier failed to produce a usable verdict. */
-  verificationFailed?: boolean;
 };
 
 /** Whether a failed verifier should be retried with the escalation provider.
@@ -62,11 +60,6 @@ export function decideEscalation(
   if (enabled.has("analyzer-findings") && input.analyzerFindings.length > 0) {
     triggers.push("analyzer-findings");
     reasons.push(`${input.analyzerFindings.length} deterministic analyzer finding(s)`);
-  }
-
-  if (enabled.has("verification-failed") && input.verificationFailed === true) {
-    triggers.push("verification-failed");
-    reasons.push("first verifier failed");
   }
 
   return { escalate: triggers.length > 0, triggers, reasons };

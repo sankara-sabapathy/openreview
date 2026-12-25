@@ -1709,6 +1709,7 @@ export async function run(): Promise<void> {
             startedAt: r.startedAt,
             endedAt: r.endedAt,
             pricing: r.pricing,
+            ...(r.error ? { error: r.error } : {}),
           });
           const legsOf = (r: TaskResult): ModelLeg[] =>
             r.legs && r.legs.length > 0 ? r.legs : [legOf(r)];
@@ -1749,16 +1750,22 @@ export async function run(): Promise<void> {
             }
             if (mainIdx >= 0) {
               const prev = results[mainIdx];
+              const mergedError = escalated.error ?? prev.error;
               results[mainIdx] = {
-                ...escalated,
-                agent: prev.agent,
+                findings: escalated.findings,
                 usage: addUsage(prev.usage, escalated.usage),
                 pricing: escalated.pricing ?? prev.pricing,
                 seconds: prev.seconds + escalated.seconds,
                 attempts: prev.attempts + escalated.attempts,
                 startedAt: prev.startedAt,
                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
+                outcome: escalated.outcome,
+                agent: prev.agent,
+                providerName: escalated.providerName,
+                model: escalated.model,
+                synthesis: escalated.synthesis,
                 legs: [...legsOf(prev), ...legsOf(escalated)],
+                ...(mergedError ? { error: mergedError } : {}),
               };
             }
             routingNotes.push(
@@ -1773,10 +1780,14 @@ export async function run(): Promise<void> {
               (escalated.attempts > 0 || escalated.usage !== null || legsOf(escalated).some((l) => l.attempts > 0))
             ) {
               const prev = results[mainIdx];
+              const escLegs = legsOf(escalated).map((l) => ({
+                ...l,
+                ...(escalated.error && !l.error ? { error: escalated.error } : {}),
+              }));
               results[mainIdx] = {
                 ...prev,
                 usage: addUsage(prev.usage, escalated.usage),
-                legs: [...legsOf(prev), ...legsOf(escalated)],
+                legs: [...legsOf(prev), ...escLegs],
                 seconds: prev.seconds + escalated.seconds,
                 attempts: prev.attempts + escalated.attempts,
                 endedAt: Math.max(prev.endedAt, escalated.endedAt),

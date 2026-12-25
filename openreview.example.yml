@@ -128,7 +128,7 @@ reviews:
     if_paths: ["**"]
     strategy: majority
     # effort: auto # per-review override: auto | frugal | standard | deep
-    # escalation: # per-review override (wins over defaults.escalation)
+    # escalation: # per-review override (replaces defaults.escalation object)
     #   to: codex
     #   triggers: [high-risk, low-confidence]
     profile: balanced # quiet | balanced | assertive (noise preset; explicit knobs below win)

@@ -37,7 +37,7 @@ import {
   type ModelLeg,
 } from "./providers.js";
 import { labelFindings, renderPriorFindings, type Synthesis } from "./synthesis.js";
-import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges } from "./reviewer.js";
+import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges, validateFindingFiles, applySuppression } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
 import { planEffort, agentSignature } from "./routing.js";
@@ -340,6 +340,11 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       }
     }
+    // Match production grounding/suppression before noise controls (also
+    // covers findings added or merged by an escalated pass).
+    fs = validateFindingFiles(fs, scopedFiles).visible;
+    const suppressPatterns = review.suppress ?? config.defaults.suppress ?? [];
+    if (suppressPatterns.length > 0) fs = applySuppression(fs, suppressPatterns).visible;
     fs = applyNoiseControls(fs, noise).visible;
     // Same bounded verification as production (auto = deep effort only).
     const verifyMode = config.defaults.verify ?? "auto";

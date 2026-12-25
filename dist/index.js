@@ -49894,10 +49894,6 @@ function decideEscalation(cfg, input) {
         triggers.push("analyzer-findings");
         reasons.push(`${input.analyzerFindings.length} deterministic analyzer finding(s)`);
     }
-    if (enabled.has("verification-failed") && input.verificationFailed === true) {
-        triggers.push("verification-failed");
-        reasons.push("first verifier failed");
-    }
     return { escalate: triggers.length > 0, triggers, reasons };
 }
 /** Merge an escalated main pass back into the review. With a synthesis result
@@ -51335,6 +51331,7 @@ async function run() {
                         startedAt: r.startedAt,
                         endedAt: r.endedAt,
                         pricing: r.pricing,
+                        ...(r.error ? { error: r.error } : {}),
                     });
                     const legsOf = (r) => r.legs && r.legs.length > 0 ? r.legs : [legOf(r)];
                     const mainIdx = results.findIndex((r) => r.agent === mainDef.name);
@@ -51369,16 +51366,22 @@ async function run() {
                         }
                         if (mainIdx >= 0) {
                             const prev = results[mainIdx];
+                            const mergedError = escalated.error ?? prev.error;
                             results[mainIdx] = {
-                                ...escalated,
-                                agent: prev.agent,
+                                findings: escalated.findings,
                                 usage: addUsage(prev.usage, escalated.usage),
                                 pricing: escalated.pricing ?? prev.pricing,
                                 seconds: prev.seconds + escalated.seconds,
                                 attempts: prev.attempts + escalated.attempts,
                                 startedAt: prev.startedAt,
                                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
+                                outcome: escalated.outcome,
+                                agent: prev.agent,
+                                providerName: escalated.providerName,
+                                model: escalated.model,
+                                synthesis: escalated.synthesis,
                                 legs: [...legsOf(prev), ...legsOf(escalated)],
+                                ...(mergedError ? { error: mergedError } : {}),
                             };
                         }
                         routingNotes.push(`> 🚀 \`${review.id}\`: escalated to \`${escalationCfg.to}\` (${decision.reasons.join("; ")})`);
@@ -51390,10 +51393,14 @@ async function run() {
                         if (mainIdx >= 0 &&
                             (escalated.attempts > 0 || escalated.usage !== null || legsOf(escalated).some((l) => l.attempts > 0))) {
                             const prev = results[mainIdx];
+                            const escLegs = legsOf(escalated).map((l) => ({
+                                ...l,
+                                ...(escalated.error && !l.error ? { error: escalated.error } : {}),
+                            }));
                             results[mainIdx] = {
                                 ...prev,
                                 usage: addUsage(prev.usage, escalated.usage),
-                                legs: [...legsOf(prev), ...legsOf(escalated)],
+                                legs: [...legsOf(prev), ...escLegs],
                                 seconds: prev.seconds + escalated.seconds,
                                 attempts: prev.attempts + escalated.attempts,
                                 endedAt: Math.max(prev.endedAt, escalated.endedAt),

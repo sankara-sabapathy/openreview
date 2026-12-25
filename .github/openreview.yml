@@ -166,7 +166,7 @@ reviews:
     # min_confidence: 0.6
     # max_findings: 10
     # effort: auto # per-review override: auto | frugal | standard | deep
-    # escalation: # per-review overlay (wins over defaults.escalation)
+    # escalation: # per-review override (replaces defaults.escalation object)
     #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
     #   triggers: [high-risk, low-confidence]
     # suppress: ["decided-pattern"] # rebutted items that must not resurrect (regex, file + comment)
