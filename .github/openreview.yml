@@ -46,6 +46,8 @@ defaults:
   latency_target_s: 300
   # USD run budget (0 disables). Requires pricing on providers/models.
   # max_cost_usd: 5
+  # Repo memory: reviewed suppression regexes loaded from this optional file.
+  memory_file: .github/openreview-memory.yml
   # Cross-file context budget + noise defaults (commented = defaults shown).
   # max_context_chars: 20000
   # context_mode: auto # auto (enclosing-function/hunk excerpts) | full | off

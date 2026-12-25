@@ -105,10 +105,15 @@ export function resolveAskProvider(config: {
   return { ok: false, reason: `unknown provider '${mainDef.provider}'` };
 }
 
-/** One bot comment's reaction signal. */
+/** One bot comment's reaction signal. Inline review comments also carry the
+ * file/line/excerpt so negative reactions can be rolled up per finding (R4). */
 export type CommentReactions = {
+  kind?: "sticky" | "inline" | "answer";
   commentId: number;
   url: string;
+  file?: string;
+  line?: number;
+  excerpt?: string;
   counts: Record<string, number>;
 };
 
@@ -131,7 +136,7 @@ export async function collectFeedbackSignals(
   repo: string,
   prNumber: number,
   botMarker = "<!-- openreview:"
-): Promise<{ comments: CommentReactions[]; totals: Record<string, number> }> {
+): Promise<{ comments: CommentReactions[]; totals: Record<string, number>; replies?: number }> {
   const comments: CommentReactions[] = [];
   const totals: Record<string, number> = {};
   try {
@@ -144,6 +149,9 @@ export async function collectFeedbackSignals(
     const botComments = all.filter(
       (c: any) => c?.user?.type === "Bot" && typeof c?.body === "string" && c.body.includes(botMarker)
     );
+    const replies = all.filter(
+      (c: any) => c?.user?.type !== "Bot" && typeof c?.body === "string" && c.body.trim() !== ""
+    ).length;
     for (const c of botComments.slice(0, 20)) {
       const { data } = await octokit.rest.reactions.listForIssueComment({
         owner,
@@ -156,10 +164,46 @@ export async function collectFeedbackSignals(
         counts[key] = (counts[key] ?? 0) + 1;
         totals[key] = (totals[key] ?? 0) + 1;
       }
-      comments.push({ commentId: c.id, url: c.html_url ?? "", counts });
+      comments.push({
+        kind: c.body.includes("openreview:sticky") ? "sticky" : "answer",
+        commentId: c.id,
+        url: c.html_url ?? "",
+        excerpt: c.body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300),
+        counts,
+      });
     }
+    // Inline review-comment reactions (per-finding signal). GitHub embeds
+    // reaction counts on the comment object, so this is one bounded list call
+    // (first 100 inline comments; residual documented for huge PRs).
+    const pulls = (octokit.rest as any).pulls;
+    if (pulls?.listReviewComments) {
+      try {
+        const res = await pulls.listReviewComments({ owner, repo, pull_number: prNumber, per_page: 100 });
+        for (const c of (res?.data ?? []) as any[]) {
+          if (c?.user?.type !== "Bot" || typeof c?.body !== "string") continue;
+          const counts: Record<string, number> = {};
+          for (const [k, v] of Object.entries(c.reactions ?? {})) {
+            if (k === "total_count" || typeof v !== "number" || v <= 0) continue;
+            counts[k] = v;
+            totals[k] = (totals[k] ?? 0) + v;
+          }
+          comments.push({
+            kind: "inline",
+            commentId: c.id,
+            url: c.html_url ?? "",
+            ...(typeof c.path === "string" ? { file: c.path } : {}),
+            ...(typeof c.line === "number" ? { line: c.line } : typeof c.original_line === "number" ? { line: c.original_line } : {}),
+            excerpt: c.body.replace(/\s+/g, " ").trim().slice(0, 300),
+            counts,
+          });
+        }
+      } catch {
+        // Inline reactions are best-effort too.
+      }
+    }
+    return { comments, totals, replies };
   } catch {
     // Signal is best-effort; an API failure is not a review failure.
+    return { comments: [], totals: {} };
   }
-  return { comments, totals };
 }

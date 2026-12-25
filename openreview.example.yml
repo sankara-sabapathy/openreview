@@ -29,6 +29,7 @@ defaults:
   max_parallel_reviews: 2 # independent reviews in flight concurrently (1-8)
   latency_target_s: 300 # soft wall-clock target; exceeding logs + notes (hard cap is max_runtime_s)
   max_cost_usd: 0 # USD run budget (0 disables); requires pricing on providers
+  memory_file: .github/openreview-memory.yml # optional reviewed suppression regexes ("" disables)
 
 providers:
   claude:

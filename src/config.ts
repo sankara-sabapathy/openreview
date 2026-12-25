@@ -634,6 +634,9 @@ export const OpenReviewConfig = z.object({
       // USD budget for the whole run (0 disables). Requires provider pricing
       // to enforce; unpriced calls still run and report cost as unknown.
       max_cost_usd: z.number().nonnegative().default(0),
+      // Optional repo memory file with reviewed suppression regexes (R4).
+      // Empty string disables. Only `suppress` entries are read.
+      memory_file: z.string().default(".github/openreview-memory.yml"),
       max_context_chars: z.number().int().nonnegative().default(20000),
       context_mode: z.enum(["auto", "full", "off"]).optional(),
       // Legacy alias; when unset, context_mode defaults to auto.
