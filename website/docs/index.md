@@ -15,6 +15,7 @@ Task-oriented walkthroughs:
 - [Multi-review, subagents, and verdicts](./multi-review) — parallel reviews, ballots, specialist scopes.
 - [Conversation and reactions](./conversation) — `/ask`, reply threads, and feedback signals.
 - [Self-hosted runners](./self-hosted) — labels, egress, sizing, and secrets hygiene.
+- [Benchmarks & results](./benchmarks) — 12-case benchmark method and published numbers.
 - [Troubleshooting](./troubleshooting) — common errors and fixes.
 
 ## Configuration reference

@@ -137,6 +137,18 @@ feedback never changes a verdict by itself — it becomes the `feedback` output
 and, after a human reviews suggested patterns, the memory file read at the top
 of the next run.
 
+## Execution model
+
+- **Each agent invocation is one stateless model call** over one diff batch,
+  returning structured findings JSON. Agents do not share a multi-turn
+  conversation and do not run an autonomous tool loop.
+- A review can run several agents; in the default `synthesize` mode `main` runs
+  as a separate call after the subagents to merge/dismiss/add findings and write
+  the summary and walkthrough.
+- Additional provider calls are bounded and explicit: extra diff batches,
+  retries, fallback legs, an optional escalated main pass, and an optional
+  verifier call. See [Budgets, fallback, escalation, and caching](./configuration/budgets-and-caching).
+
 ## Design invariants
 
 - **Single bundled action, no backend.** One Node 24 process in your runner;

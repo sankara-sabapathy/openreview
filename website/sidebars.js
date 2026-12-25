@@ -9,7 +9,7 @@ const sidebars = {
         type: "category",
         label: "Guides",
         collapsed: false,
-        items: ["multi-review", "conversation", "self-hosted", "troubleshooting"],
+        items: ["multi-review", "conversation", "self-hosted", "benchmarks", "troubleshooting"],
       },
       {
         type: "category",
