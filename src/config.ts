@@ -612,6 +612,12 @@ export const OpenReviewConfig = z.object({
       // Max agents in flight per review. Unbounded fan-out rate-limits small
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),
+      // Independent reviews in flight (1-8, default 2). Shared token ledgers
+      // reserve input before calls, so parallel reviews cannot overspend.
+      max_parallel_reviews: z.number().int().min(1).max(8).default(2),
+      // Soft warning target in seconds (default 300 = 5 min). Exceeding it
+      // logs and adds a sticky note but does not cut the hard deadline.
+      latency_target_s: z.number().int().min(30).max(14400).default(300),
       max_context_chars: z.number().int().nonnegative().default(20000),
       context_mode: z.enum(["auto", "full", "off"]).optional(),
       // Legacy alias; when unset, context_mode defaults to auto.

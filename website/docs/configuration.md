@@ -28,6 +28,8 @@ defaults:
   verify: auto                  # bounded read-only verification: auto (deep only) | always | off
   max_verify_findings: 5        # medium/high model findings checked per review (0 disables)
   max_concurrency: 4            # agents in flight per review (default 4)
+  max_parallel_reviews: 2       # independent reviews in flight concurrently (1-8, default 2)
+  latency_target_s: 300         # soft latency target (default 300s); warn + sticky note when exceeded
   max_context_chars: 20000       # context budget per review (0 = diff only)
   context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
   # include_full_files: false    # legacy alias: true => full, false => auto (when context_mode is not set)
@@ -251,6 +253,18 @@ the shipped defaults is tens of minutes. These knobs bound it:
   verdict.
 - `defaults.max_concurrency` (1-32, default 4): caps agents in flight per review,
   so a large fan-out is shaped instead of burst.
+- `defaults.max_parallel_reviews` (1-8, default 2): independent reviews run
+  concurrently up to this limit; results, findings, verdicts, and footer rows
+  keep the configured review order. Shared token ledgers reserve before calls,
+  so parallel reviews cannot overspend.
+- `defaults.latency_target_s` (30-14400, default 300): soft wall-clock target.
+  Exceeding it logs a warning and adds a sticky note; the hard stop remains
+  `max_runtime_s`.
+- **Stage timings**: logs now include per-review triage/analyzer, context,
+  agents+synth, verification, and total seconds, plus diff-fetch, review-phase,
+  inline-publish, sticky-publish, and total run timings. The sticky footer adds
+  a compact `Latency:` line with elapsed time, target, diff fetch, review phase,
+  and slowest review.
 - `defaults.max_tokens_per_run` (default `1000000`, `0` disables): shared token
   ledger for the whole run, across reviews, batches, retries, and fallback legs.
 - `defaults.max_tokens_per_agent` (default `250000`, `0` disables): per-agent

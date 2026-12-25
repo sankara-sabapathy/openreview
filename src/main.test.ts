@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runPooled, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode, planPromptCache } from "./main.js";
+import { runPooled, runReviewBatch, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode, planPromptCache } from "./main.js";
 
 describe("runPooled (issue #51)", () => {
   it("preserves result order regardless of completion order", async () => {
@@ -144,6 +144,38 @@ describe("getPrDiff (issue #50)", () => {
     const moved = await getPrDiff(mk(["old", "new"]), "o", "r", 1, undefined);
     assert.equal(moved.headSha, "new");
     assert.equal(moved.stale, true);
+  });
+});
+
+describe("runReviewBatch (R2)", () => {
+  it("overlaps independent reviews up to the limit and preserves input order", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const task = (name: string) => async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, name === "slow" ? 30 : 5));
+      inFlight--;
+      return name;
+    };
+    const out = await runReviewBatch(["slow", "fast", "third"], (name) => task(name)(), 2);
+    assert.equal(peak, 2, "two reviews should overlap, never exceed the limit");
+    assert.deepEqual(out, ["slow", "fast", "third"]);
+    assert.deepEqual(await runReviewBatch([], async () => 1, 2), []);
+  });
+
+  it("respects a limit of 1 and does not create extra workers", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const out = await runReviewBatch([1, 2, 3], async (n) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return n * 2;
+    }, 1);
+    assert.equal(peak, 1);
+    assert.deepEqual(out, [2, 4, 6]);
   });
 });
 
