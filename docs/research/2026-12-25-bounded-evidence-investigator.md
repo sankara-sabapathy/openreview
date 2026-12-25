@@ -9,6 +9,12 @@ tool-using agents? If we add tools, what is the smallest architecture that
 improves review quality without blowing up cost, latency, or the security
 boundary?
 
+> Implementation update (2026-12-25): Phases 1–2 are implemented as opt-in
+> `defaults.investigator`, and the forced-trigger A/B benchmark was negative
+> (lower precision and higher latency than the single-call verifier), so it
+> stays off by default. See
+> `benchmark/reports/2026-12-25-investigator-ab.md`.
+
 ## Recommendation
 
 Keep **single-call agents as the default**. Add an **opt-in, bounded,

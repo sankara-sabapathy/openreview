@@ -14,7 +14,7 @@ OPENCODE_API_KEY=... npm run bench -- --out run.json --report report.md
 
 The runner uses `.github/openreview.yml` by default (`--config` to pick
 another). Keys come from the env var each provider's `key_from` names, exactly
-as in the action. Every run spends real provider budget: 12 cases × the
+as in the action. Every run spends real provider budget: 15 cases × the
 config's agents, plus the `main` synthesizer call when `main_mode` is
 `synthesize` (the default).
 
@@ -41,6 +41,7 @@ case set.
 ## Published reports
 
 - [2026-12-25 — DeepSeek V4.1 Flash baseline vs Muse Ember escalation](reports/2026-12-25-escalation-ab.md)
+- [2026-12-25 — single-call verifier vs Bounded Evidence Investigator](reports/2026-12-25-investigator-ab.md)
 - [Research: Bounded Evidence Investigator](../docs/research/2026-12-25-bounded-evidence-investigator.md)
 
 ## What is measured
