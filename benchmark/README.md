@@ -38,6 +38,10 @@ per-case deltas.
 Other flags: `--only id1,id2` runs a subset, `--cases <dir>` points at another
 case set.
 
+## Published reports
+
+- [2026-12-25 — DeepSeek V4.1 Flash baseline vs Muse Ember escalation](reports/2026-12-25-escalation-ab.md)
+
 ## What is measured
 
 Each case is reviewed through the same review orchestrator as the action:
