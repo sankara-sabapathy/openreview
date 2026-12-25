@@ -44,4 +44,4 @@ comments with net-negative reactions produce advisory suppression regex
 suggestions for `.github/openreview-memory.yml`; operators review and commit
 accepted patterns themselves. For cross-run analysis, store the `feedback`
 outputs as JSON artifacts and aggregate them with the feedback rollup CLI
-(see [configuration](configuration#feedback-rollup-and-repo-memory)).
+(see [feedback and repo memory](configuration/feedback-and-memory)).

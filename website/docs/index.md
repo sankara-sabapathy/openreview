@@ -4,19 +4,32 @@ Everything about configuring and running OpenReview AI.
 
 ## Start here
 
-- [Quickstart](./quickstart) — first review in 5 minutes.
 - [Intro](./intro) — what OpenReview is and isn't.
+- [Quickstart](./quickstart) — first review in ~5 minutes.
 
-## Configure
+## Guides
 
-- [Configuration](./configuration) — the full `openreview.yml` reference.
-- [Review templates](./templates) — inherit shared config with `extends`.
-- [Multi-review + subagents + verdict](./multi-review) — parallel reviews, ballots, verdicts.
-- [Providers](./providers) — Claude, OpenAI, OpenCode Go/Zen, and any custom endpoint.
+Task-oriented walkthroughs:
 
-## Operate
+- [Multi-review, subagents, and verdicts](./multi-review) — parallel reviews, ballots, specialist scopes.
+- [Conversation and reactions](./conversation) — `/ask`, reply threads, and feedback signals.
+- [Self-hosted runners](./self-hosted) — labels, egress, sizing, and secrets hygiene.
+- [Troubleshooting](./troubleshooting) — common errors and fixes.
 
-- [Conversation](./conversation) — ask the reviewer questions, reaction signal.
-- [Self-hosted runners](./self-hosted) — labels, egress, secrets hygiene.
+## Configuration reference
+
+Lookup docs split by topic so you don't have to scan one giant file:
+
+- [Configuration overview](./configuration) — file resolution, structure, validation.
+- [Defaults](./configuration/defaults) — every run-wide setting and its default.
+- [Reviews, agents, and verdicts](./configuration/reviews) — scopes, agents, global verdict, noise/suppression.
+- [Context and analysis](./configuration/context-and-analysis) — batching, context, repo map, effort routing, analyzers, verification.
+- [Budgets, fallback, escalation, and caching](./configuration/budgets-and-caching) — runtime/token/USD budgets, model chains, escalation, prompt caching.
+- [Feedback and repo memory](./configuration/feedback-and-memory) — per-run feedback, cross-run rollup, reviewed suppressions.
+- [Templates](./templates) — inherit shared config with `extends`.
 - [Versioning](./versioning) — releases, tags, config compatibility.
-- [Troubleshooting](./troubleshooting) — errors and fixes.
+
+## Providers
+
+- [Providers overview](./providers/) — protocols, keys, and provider knobs.
+- [Claude](./providers/claude) · [OpenAI](./providers/openai) · [OpenCode Go](./providers/opencode-go) · [OpenCode Zen](./providers/opencode-zen) · [Custom](./providers/custom)

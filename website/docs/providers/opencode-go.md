@@ -57,7 +57,7 @@ Usage beyond limits blocks unless **Use balance** (Zen credits) is enabled in th
 ## Recommended config
 
 Free and low-cost models can disappear without notice, so pair the primary model with a
-[`fallback_models`](../configuration.md#model-fallback) chain. When a model answers
+[`fallback_models`](../configuration/budgets-and-caching#model-fallback) chain. When a model answers
 "Model is unavailable" or is out of quota, the review moves to the next model in the
 same run instead of failing.
 

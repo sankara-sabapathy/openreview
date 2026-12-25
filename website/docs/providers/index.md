@@ -1,6 +1,10 @@
 # Providers overview
 
-Any provider with an OpenAI- or Anthropic-shaped HTTP API works. Pick a page:
+Any provider with an OpenAI- or Anthropic-shaped HTTP API works. Provider entries
+live under top-level `providers{}` in `.github/openreview.yml`; pricing, fallback,
+and escalation details are in
+[Budgets, fallback, escalation, and caching](../configuration/budgets-and-caching).
+Pick a provider guide:
 
 - [Claude (Anthropic direct)](./claude) — `protocol: anthropic-messages`
 - [OpenAI (incl. Codex models)](./openai) — `protocol: openai-chat`
