@@ -47981,7 +47981,6 @@ function loadMemorySuppressions(file) {
 
 ;// CONCATENATED MODULE: ./dist-src/github.js
 
-
 const STICKY_MARKER = "<!-- openreview:sticky -->";
 /** Scrub key-shaped secrets out of error text (issue #58f). Provider error
  * bodies travel into the sticky's agent-error block; a gateway that echoes
@@ -48002,33 +48001,6 @@ function sanitizeErrorDetail(text, cap = 300) {
     out = out.replace(/\s+/g, " ").trim();
     return out.length > cap ? out.slice(0, cap) + "…" : out;
 }
-function actionBase() {
-    // Prefer the action's own coordinates so forks/renames keep working; the
-    // hardcoded default matches this repo's published location.
-    const repo = process.env.GITHUB_ACTION_REPOSITORY || "sankara-sabapathy/openreview";
-    const ref = process.env.GITHUB_ACTION_REF || "";
-    // With `uses: ./` (how PRs dogfood unreleased changes) GITHUB_ACTION_REF is the
-    // checkout ref — `refs/pull/62/merge` — which raw.githubusercontent cannot
-    // serve, so the logo would 404 in every comment. Prefer the PR's head branch,
-    // then any plain branch/tag, and fall back to the default branch.
-    //
-    // Only trust GITHUB_HEAD_REF when the head branch actually lives in THIS
-    // repo: on a fork PR it does not, and {base}/{head}/assets 404s — the exact
-    // failure this function exists to prevent.
-    const headRepo = github.context?.payload?.pull_request?.head?.repo?.full_name;
-    const head = typeof headRepo === "string" && headRepo.toLowerCase() === repo.toLowerCase()
-        ? process.env.GITHUB_HEAD_REF || ""
-        : "";
-    if (head && !head.includes("..") && !/[~^:\\]|\s/.test(head))
-        return { repo, ref: head };
-    if (/^[\w.\-/]+$/.test(ref) && !ref.startsWith("refs/"))
-        return { repo, ref };
-    return { repo, ref: "main" };
-}
-function logoUrl() {
-    const { repo, ref } = actionBase();
-    return `https://raw.githubusercontent.com/${repo}/${ref}/assets/logo.svg`;
-}
 const OUTCOME_LABEL = {
     ok: "✅ reviewed",
     "no-findings": "✅ no findings",
@@ -48037,20 +48009,13 @@ const OUTCOME_LABEL = {
     unparseable: "⚠️ unusable response",
     error: "❌ failed",
 };
-/** Inline brand mark for comment headers. It lives inside the heading/text
- * line (no float), so GitHub keeps it on the same visual line, honors
- * `align="middle"` for vertical centering, and lets narrow/mobile wrap the
- * title naturally. */
-function logoImg(size = 28) {
-    // Decorative: the heading/text right beside it already names OpenReview AI,
-    // so an empty alt avoids screen readers announcing the brand twice.
-    return `<img src="${logoUrl()}" width="${size}" height="${size}" align="middle" alt="" />`;
-}
-/** Heading with the logo inline: `## <img ... /> Title`. The image sits on the
- * same line as the heading text without float hacks or a stray `<br />`. */
+/** Brand mark for comment headers. A plain emoji renders consistently in
+ * GitHub-flavored Markdown and never depends on a remote image URL (a raw
+ * branch URL 404s once the PR branch is deleted). */
+const BRAND_MARK = "🤖";
+/** Heading with the brand mark inline: `## 🤖 Title`. */
 function brandedHeading(level, title) {
-    const size = level <= 2 ? 28 : 20;
-    return `${"#".repeat(level)} ${logoImg(size)} ${title}`;
+    return `${"#".repeat(level)} ${BRAND_MARK} ${title}`;
 }
 /** Inject the brand mark into the first line of an already-headed section.
  * Append mode only brands a fresh comment; history sections stay compact. */
@@ -48060,7 +48025,7 @@ function withBrandHeader(section) {
     const rest = nl === -1 ? "" : section.slice(nl);
     const m = /^(#{1,6})\s+(.*)$/.exec(first);
     if (!m)
-        return `${logoImg()}\n\n${section}`;
+        return `${brandedHeading(2, "OpenReview AI")}\n\n${section}`;
     return brandedHeading(m[1].length, m[2]) + rest;
 }
 /** Fresh sticky body for append mode's first run and post-rotation runs. */
@@ -48421,7 +48386,7 @@ async function upsertStickyComment(octokit, owner, repo, issueNumber, body) {
 }
 /**
  * Append-mode publish (issue #69): the sticky becomes a per-run history.
- * First run creates a marker+logo+section body; later runs append sections.
+ * First run creates a marker+branded section body; later runs append sections.
  * Past STICKY_LIMIT a fresh comment starts and the old one is marked
  * superseded, so there is always one canonical comment.
  *
@@ -48497,7 +48462,7 @@ validLines) {
     }
     // File-level (line-less) findings used to be silently discarded by the
     // `.filter(line > 0)`; they now ride in the review body (issue #53).
-    let body = `${logoImg(20)} **OpenReview AI:** ${verdict} (${findings.length} findings)`;
+    let body = `**${BRAND_MARK} OpenReview AI:** ${verdict} (${findings.length} findings)`;
     if (fileLevel.length > 0) {
         const shown = fileLevel.slice(0, 10);
         body += "\n\n**File-level notes:**\n" + shown.map((f) => `- \`${f.file}\`: ${f.comment}`).join("\n");
