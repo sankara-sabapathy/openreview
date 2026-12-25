@@ -438,8 +438,11 @@ How it runs:
 - On `verification-failed`, the same bounded verifier evidence is retried with
   the escalation provider instead of skipping verification.
 - **Budget-aware:** escalation uses the same `max_runtime_s`, token ledgers, and
-  `max_cost_usd` as every other call. If it is skipped or fails, the first-pass
-  findings are kept (never erased) and the sticky notes the outcome.
+  `max_cost_usd` as every other call. The main agent's escalation pass shares
+  `max_tokens_per_agent` with its first pass, and a verifier retry shares it
+  with the first verifier attempt, so an exhausted per-agent budget skips
+  escalation rather than doubling the allowance. If it is skipped or fails, the
+  first-pass findings are kept (never erased) and the sticky notes the outcome.
 - **Measured:** the benchmark runner honors the same config, recording
   escalation calls separately for tokens/cost/latency, so standard vs escalated
   paths can be compared with `--compare`.

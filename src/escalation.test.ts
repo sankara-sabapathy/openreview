@@ -164,6 +164,16 @@ describe("escalation config validation (R6)", () => {
     assert.throws(() => assertProviderRefs(cfg), /Unknown model entry 'missing'/);
   });
 
+  it("rejects unknown plain escalation provider refs", () => {
+    const cfg = parseConfig({
+      version: 1,
+      defaults: { escalation: { to: "typo-provider" } },
+      providers: { open: { model: "m" } },
+      reviews: [{ id: "r", main: { provider: "open", instructions: "review" } }],
+    });
+    assert.throws(() => assertProviderRefs(cfg), /Unknown provider 'typo-provider' in escalation\.to/);
+  });
+
   it("rejects unknown trigger names", () => {
     assert.throws(() =>
       parseConfig({

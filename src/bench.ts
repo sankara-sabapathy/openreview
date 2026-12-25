@@ -273,19 +273,27 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);
     const escalationCfg = review.escalation ?? config.defaults.escalation;
     const escalationProvider = escalationCfg ? providerByRef(escalationCfg.to) : undefined;
+    if (escalationCfg && !escalationProvider) {
+      console.error(`${id}: escalation provider '${escalationCfg.to}' not found; escalation disabled.`);
+    }
     const escalationRecords: AgentRecord[] = [];
     const noise = resolveNoise({
       profile: review.profile ?? config.defaults.profile,
       min_confidence: review.min_confidence ?? config.defaults.min_confidence,
       max_findings: review.max_findings ?? config.defaults.max_findings,
     });
+    // Match production grounding/suppression before the escalation decision
+    // (and before noise controls).
+    fs = validateFindingFiles(fs, scopedFiles).visible;
+    const suppressPatterns = review.suppress ?? config.defaults.suppress ?? [];
+    if (suppressPatterns.length > 0) fs = applySuppression(fs, suppressPatterns).visible;
     if (escalationCfg && escalationProvider) {
       const currentAnalyzer = fs.filter((f) => f.agent === "analyzer");
       const noiseVisible = applyNoiseControls(fs, noise).visible;
       const decision = decideEscalation(escalationCfg, {
         risk: effortPlan.risk,
-        findings: noiseVisible,
-        analyzerFindings: noiseVisible.filter((f) => f.agent === "analyzer"),
+        findings: noiseVisible.filter((f) => f.agent !== "analyzer"),
+        analyzerFindings: currentAnalyzer,
       });
       if (decision.escalate) {
         const modelFindings = fs.filter((f) => f.agent !== "analyzer");
@@ -345,10 +353,9 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       }
     }
-    // Match production grounding/suppression before noise controls (also
-    // covers findings added or merged by an escalated pass).
+    // Revalidate/suppress findings added or merged by an escalated pass, then
+    // apply noise controls.
     fs = validateFindingFiles(fs, scopedFiles).visible;
-    const suppressPatterns = review.suppress ?? config.defaults.suppress ?? [];
     if (suppressPatterns.length > 0) fs = applySuppression(fs, suppressPatterns).visible;
     fs = applyNoiseControls(fs, noise).visible;
     // Same bounded verification as production (auto = deep effort only).

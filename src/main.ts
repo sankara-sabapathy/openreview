@@ -1689,8 +1689,8 @@ export async function run(): Promise<void> {
         const noiseVisible = applyNoiseControls(findings, noise).visible;
         const decision = decideEscalation(escalationCfg, {
           risk: effortPlan.risk,
-          findings: noiseVisible,
-          analyzerFindings: noiseVisible.filter((f) => f.agent === "analyzer"),
+          findings: noiseVisible.filter((f) => f.agent !== "analyzer"),
+          analyzerFindings: currentAnalyzer,
         });
         if (decision.escalate) {
           const modelFindings = findings.filter((f) => f.agent !== "analyzer");
@@ -1768,7 +1768,10 @@ export async function run(): Promise<void> {
                 attempts: prev.attempts + escalated.attempts,
                 startedAt: prev.startedAt,
                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
-                outcome: escalated.outcome,
+                outcome:
+                  findings.some((f) => f.agent !== "analyzer") && escalated.outcome !== "ok"
+                    ? "ok"
+                    : escalated.outcome,
                 agent: prev.agent,
                 providerName:
                   prev.providerName === escalated.providerName

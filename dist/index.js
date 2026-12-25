@@ -46210,11 +46210,19 @@ function assertProviderRefs(config) {
             return;
         resolveDottedProvider(config.providers, ref);
     };
-    checkRef(config.defaults.escalation?.to);
+    const checkEscalationRef = (ref) => {
+        if (!ref || hasOwn(config.providers, ref))
+            return;
+        if (!ref.includes(".")) {
+            throw new Error(`Unknown provider '${ref}' in escalation.to.`);
+        }
+        resolveDottedProvider(config.providers, ref);
+    };
+    checkEscalationRef(config.defaults.escalation?.to);
     for (const r of config.reviews) {
         for (const a of [r.main, ...r.subagents])
             checkRef(a.provider);
-        checkRef(r.escalation?.to);
+        checkEscalationRef(r.escalation?.to);
     }
 }
 function resolveProvider(provider, keys, env, sessionId) {
@@ -51318,8 +51326,8 @@ async function run() {
                 const noiseVisible = applyNoiseControls(findings, noise).visible;
                 const decision = decideEscalation(escalationCfg, {
                     risk: effortPlan.risk,
-                    findings: noiseVisible,
-                    analyzerFindings: noiseVisible.filter((f) => f.agent === "analyzer"),
+                    findings: noiseVisible.filter((f) => f.agent !== "analyzer"),
+                    analyzerFindings: currentAnalyzer,
                 });
                 if (decision.escalate) {
                     const modelFindings = findings.filter((f) => f.agent !== "analyzer");
@@ -51381,7 +51389,9 @@ async function run() {
                                 attempts: prev.attempts + escalated.attempts,
                                 startedAt: prev.startedAt,
                                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
-                                outcome: escalated.outcome,
+                                outcome: findings.some((f) => f.agent !== "analyzer") && escalated.outcome !== "ok"
+                                    ? "ok"
+                                    : escalated.outcome,
                                 agent: prev.agent,
                                 providerName: prev.providerName === escalated.providerName
                                     ? escalated.providerName

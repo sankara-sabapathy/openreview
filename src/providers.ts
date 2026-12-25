@@ -737,10 +737,17 @@ export function assertProviderRefs(config: OpenReviewConfig): void {
     if (!ref.includes(".")) return;
     resolveDottedProvider(config.providers, ref);
   };
-  checkRef(config.defaults.escalation?.to);
+  const checkEscalationRef = (ref: string | undefined) => {
+    if (!ref || hasOwn(config.providers, ref)) return;
+    if (!ref.includes(".")) {
+      throw new Error(`Unknown provider '${ref}' in escalation.to.`);
+    }
+    resolveDottedProvider(config.providers, ref);
+  };
+  checkEscalationRef(config.defaults.escalation?.to);
   for (const r of config.reviews) {
     for (const a of [r.main, ...r.subagents]) checkRef(a.provider);
-    checkRef(r.escalation?.to);
+    checkEscalationRef(r.escalation?.to);
   }
 }
 
