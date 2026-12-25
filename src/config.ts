@@ -46,6 +46,29 @@ export const FallbackModel = z.union([
 ]);
 export type FallbackModel = z.infer<typeof FallbackModel>;
 
+// Opt-in model escalation router (R6). `to` names the stronger provider
+// (plain or dotted, e.g. `opencode.pro`); deterministic triggers decide when
+// a cheap first pass is worth re-checking with it within the run budget.
+export const EscalationTrigger = z.enum([
+  "high-risk",
+  "low-confidence",
+  "analyzer-findings",
+  "verification-failed",
+]);
+export type EscalationTrigger = z.infer<typeof EscalationTrigger>;
+
+export const EscalationConfig = z.object({
+  to: z.string().min(1),
+  triggers: z.array(EscalationTrigger).min(1).default([
+    "high-risk",
+    "low-confidence",
+    "verification-failed",
+  ]),
+  // Escalate when any model finding carries confidence below this threshold.
+  min_confidence: z.number().min(0).max(1).default(0.7),
+});
+export type EscalationConfig = z.infer<typeof EscalationConfig>;
+
 export const ProviderConfig = z.object({
   // Deprecated alias kept for back-compat; maps to protocol + default base_url.
   // Prefer the generic fields below: any provider works with base_url + key_from + model.
@@ -555,6 +578,8 @@ export const ReviewConfig = z.object({
   // frugal = main-only reviewer, standard = configured agents, deep = all
   // agents + extended deterministic analyzer rules.
   effort: z.enum(["auto", "frugal", "standard", "deep"]).optional(),
+  // Per-review escalation override; wins over defaults.escalation.
+  escalation: EscalationConfig.optional(),
   // Noise controls (issue #21): profile preset + explicit overrides (win).
   profile: z.enum(["quiet", "balanced", "assertive"]).optional(),
   min_confidence: z.number().min(0).max(1).optional(),
@@ -622,6 +647,9 @@ export const OpenReviewConfig = z.object({
       // with findings, off = never. Max medium/high model findings verified.
       verify: z.enum(["auto", "always", "off"]).default("auto"),
       max_verify_findings: z.number().int().min(0).max(20).default(5),
+      // R6 opt-in escalation router: cheap first pass, stronger model second
+      // pass when deterministic triggers fire, within the same budgets.
+      escalation: EscalationConfig.optional(),
       // Max agents in flight per review. Unbounded fan-out rate-limits small
       // providers and turns retries into a 429 storm.
       max_concurrency: z.number().int().min(1).max(32).default(4),

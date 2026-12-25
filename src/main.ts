@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import * as YAML from "yaml";
-import { parseConfig, formatZodError, type OpenReviewConfig, type PricingConfig } from "./config.js";
+import { parseConfig, formatZodError, type OpenReviewConfig, type PricingConfig, type ProviderConfig } from "./config.js";
 import { ZodError } from "zod";
 import { templateContextFor, resolveExtends, mergeConfigs, parseConfigLoose } from "./templates.js";
 import {
@@ -46,6 +46,7 @@ import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./an
 import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
+import { decideEscalation, mergeEscalation } from "./escalation.js";
 
 const CONFIG_CANDIDATES = [
   ".github/openreview.yml",
@@ -1394,6 +1395,20 @@ export async function run(): Promise<void> {
           (analyzerFindings.length > 0 ? `, analyzer findings=${analyzerFindings.length}` : "") +
           (priorReview ? `, incremental carry (${priorRender!.shown}/${priorRender!.total} prior findings)` : "")
       );
+      const resolveRef = (ref: string): ProviderConfig | undefined => {
+        if (config.providers[ref]) return config.providers[ref];
+        if (!ref.includes(".")) return undefined;
+        try {
+          return resolveDottedProvider(config.providers, ref).config;
+        } catch {
+          return undefined;
+        }
+      };
+      const escalationCfg = review.escalation ?? config.defaults.escalation;
+      const escalationProvider = escalationCfg ? resolveRef(escalationCfg.to) : undefined;
+      if (escalationCfg && !escalationProvider) {
+        logWarning(`Review ${review.id}: escalation provider '${escalationCfg.to}' not found; escalation disabled.`);
+      }
       // Thunks, not promises: runAgent must not start until the pool allows it
       // (an eager promise is already in flight, so the cap would be a no-op).
       // The optional argument is the synthesizer's <prior_findings> block,
@@ -1403,9 +1418,10 @@ export async function run(): Promise<void> {
         isMain: boolean,
         view: ReviewView,
         subFlags: PromptCacheFlags = { diff: false, context: false },
-        gateGroup?: string
+        gateGroup?: string,
+        override?: { providerName: string; provider: ProviderConfig }
       ): ((priorFindings?: string) => Promise<TaskResult>) | null => {
-        let provider = config.providers[a.provider];
+        let provider = override?.provider ?? config.providers[a.provider];
         if (!provider) {
           if (a.provider.includes(".")) {
             // Validated at load; throws naming both halves as a backstop.
@@ -1416,6 +1432,7 @@ export async function run(): Promise<void> {
           }
         }
         const p = provider;
+        const providerName = override?.providerName ?? a.provider;
         // Per-agent ledger survives batches, retries, and fallback legs.
         const agentBudget = createTokenBudget(maxTokensPerAgent);
         const failedTask = (e: unknown): TaskResult => {
@@ -1439,7 +1456,7 @@ export async function run(): Promise<void> {
             error: msg,
             outcome: "error" as const,
             agent: a.name,
-            providerName: a.provider,
+            providerName,
             model: p.model,
             legs: e instanceof ChainFailedError ? e.legs : undefined,
           };
@@ -1485,7 +1502,7 @@ export async function run(): Promise<void> {
             endedAt: last.endedAt,
             outcome,
             agent: a.name,
-            providerName: a.provider,
+            providerName,
             model: last.model,
             pricing: last.pricing,
             synthesis: isMain ? mergeSynthesisBatches(parts) : undefined,
@@ -1493,14 +1510,16 @@ export async function run(): Promise<void> {
           };
         };
         return async (priorFindings?: string) => {
-          const flags = isMain
-            ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
-            : subFlags;
+          const flags = override
+            ? { diff: false, context: false }
+            : isMain
+              ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
+              : subFlags;
           const callBatch = (i: number) => {
             const run = () =>
               runAgentWithFallback({
                 agentName: a.name,
-                providerName: a.provider,
+                providerName,
                 provider: p,
                 instructions: a.instructions,
                 diff: view.batches[i].diff,
@@ -1542,7 +1561,7 @@ export async function run(): Promise<void> {
             endedAt: result.endedAt,
             outcome: result.outcome,
             agent: a.name,
-            providerName: a.provider,
+            providerName,
             model: result.model,
             synthesis: result.synthesis,
             legs: result.legs,
@@ -1593,7 +1612,13 @@ export async function run(): Promise<void> {
       // Bounded fan-out (issue #51), with one warm-up call per same-model
       // group (M3) so siblings read the cached prefix instead of all missing.
       const agentsStartedAt = Date.now();
-      const { results, findings: merged, dismissed, synthesis, reported } = await runReviewAgents({
+      const {
+        results,
+        findings: merged,
+        dismissed,
+        synthesis: initialSynthesis,
+        reported,
+      } = await runReviewAgents({
         main: mainTask,
         subs: subTasks,
         synthesize,
@@ -1602,6 +1627,7 @@ export async function run(): Promise<void> {
         subWarmGroups,
         mainWarmGroup,
       });
+      let synthesis = initialSynthesis;
       const agentsSeconds = (Date.now() - agentsStartedAt) / 1000;
       // Deterministic analyzer findings are exact file:line evidence; merge
       // them before dedupe/grounding so they render and vote like any finding.
@@ -1616,11 +1642,6 @@ export async function run(): Promise<void> {
           `Review ${review.id}: synthesizer produced no usable result; keeping all ${reported} subagent finding(s).`
         );
       }
-      const agentErrors = results
-        .filter((r) => r.error)
-        // Sanitized for the sticky (issue #58f): provider error bodies may
-        // echo request material. Full text stays in the Actions log above.
-        .map((r) => `- \`${r.agent}\`: ${sanitizeErrorDetail(r.error!)}`);
       if (review.verdict.deduplicate) findings = dedupeFindings(findings);
       // Grounding (issue #56): a finding on a file this review never saw is
       // model drift, not signal — it neither shows nor votes. Dropped files
@@ -1647,6 +1668,130 @@ export async function run(): Promise<void> {
           );
         }
       }
+      // R6 model escalation router (opt-in): the cheap first pass already
+      // produced findings; deterministic triggers decide whether one stronger
+      // main reviewer/synthesizer pass is worth its cost. Budgets/deadline are
+      // the same shared ledgers, so escalation cannot overspend or overrun.
+      if (escalationCfg && escalationProvider) {
+        const currentAnalyzer = findings.filter((f) => f.agent === "analyzer");
+        const decision = decideEscalation(escalationCfg, {
+          risk: effortPlan.risk,
+          findings,
+          analyzerFindings: currentAnalyzer,
+        });
+        if (decision.escalate) {
+          const modelFindings = findings.filter((f) => f.agent !== "analyzer");
+          const useSynthesis = modelFindings.length > 0 || synthesis !== undefined;
+          const priorBlock = useSynthesis ? renderPriorFindings(labelFindings(modelFindings)) : undefined;
+          const escalationTask = makeTask(
+            mainDef,
+            true,
+            mainView,
+            { diff: false, context: false },
+            undefined,
+            { providerName: escalationCfg.to, provider: escalationProvider }
+          );
+          logInfo(
+            `Review ${review.id}: escalating to ${escalationCfg.to} (${decision.reasons.join("; ")})`
+          );
+          const escalated = escalationTask ? await escalationTask(priorBlock) : null;
+          const usable = escalated && (escalated.outcome === "ok" || escalated.outcome === "no-findings");
+          const legOf = (r: TaskResult): ModelLeg => ({
+            model: r.model,
+            usage: r.usage,
+            seconds: r.seconds,
+            attempts: r.attempts,
+            startedAt: r.startedAt,
+            endedAt: r.endedAt,
+            pricing: r.pricing,
+          });
+          const legsOf = (r: TaskResult): ModelLeg[] =>
+            r.legs && r.legs.length > 0 ? r.legs : [legOf(r)];
+          const mainIdx = results.findIndex((r) => r.agent === mainDef.name);
+          if (usable && escalated) {
+            const mergedEsc = mergeEscalation({
+              priorFindings: findings,
+              analyzerFindings: currentAnalyzer,
+              escalatedFindings: escalated.findings,
+              escalatedSynthesis: escalated.synthesis,
+            });
+            findings = mergedEsc.findings;
+            if (mergedEsc.dismissed.length > 0) dismissed.push(...mergedEsc.dismissed);
+            if (
+              escalated.synthesis &&
+              (escalated.synthesis.summary || escalated.synthesis.walkthrough.length > 0)
+            ) {
+              synthesis = escalated.synthesis;
+            }
+            // Ground and suppress the escalated findings again: the stronger
+            // model is still untrusted output and may invent files or mention
+            // a decided item.
+            const escCheck = validateFindingFiles(findings, scopedFiles);
+            if (escCheck.dropped.length > 0) {
+              logWarning(
+                `Review ${review.id}: escalation dropped ${escCheck.dropped.length} finding(s) on files outside scope.`
+              );
+              findings = escCheck.visible;
+            }
+            if (suppress.length > 0) {
+              const before = findings.length;
+              findings = applySuppression(findings, suppress).visible;
+              if (findings.length < before) {
+                logInfo(
+                  `Review ${review.id}: suppression dropped ${before - findings.length} escalated finding(s)`
+                );
+              }
+            }
+            if (mainIdx >= 0) {
+              const prev = results[mainIdx];
+              results[mainIdx] = {
+                ...escalated,
+                agent: prev.agent,
+                usage: addUsage(prev.usage, escalated.usage),
+                pricing: escalated.pricing ?? prev.pricing,
+                seconds: prev.seconds + escalated.seconds,
+                attempts: prev.attempts + escalated.attempts,
+                startedAt: prev.startedAt,
+                endedAt: Math.max(prev.endedAt, escalated.endedAt),
+                legs: [...legsOf(prev), ...legsOf(escalated)],
+              };
+            }
+            routingNotes.push(
+              `> 🚀 \`${review.id}\`: escalated to \`${escalationCfg.to}\` (${decision.reasons.join("; ")})`
+            );
+          } else if (escalated) {
+            // Fail-safe: a failed/skipped escalation never erases the first
+            // pass, but any spend it made is still accounted for on the main
+            // agent's usage legs.
+            if (
+              mainIdx >= 0 &&
+              (escalated.attempts > 0 || escalated.usage !== null || legsOf(escalated).some((l) => l.attempts > 0))
+            ) {
+              const prev = results[mainIdx];
+              results[mainIdx] = {
+                ...prev,
+                usage: addUsage(prev.usage, escalated.usage),
+                legs: [...legsOf(prev), ...legsOf(escalated)],
+                seconds: prev.seconds + escalated.seconds,
+                attempts: prev.attempts + escalated.attempts,
+                endedAt: Math.max(prev.endedAt, escalated.endedAt),
+              };
+            }
+            const why = escalated.error ?? escalated.outcome;
+            logWarning(
+              `Review ${review.id}: escalation to ${escalationCfg.to} failed/skipped (${why}); keeping first-pass findings.`
+            );
+            routingNotes.push(
+              `> ⏭️ \`${review.id}\`: escalation to \`${escalationCfg.to}\` did not complete (${sanitizeErrorDetail(why, 120)}); kept first pass`
+            );
+          }
+        }
+      }
+      const agentErrors = results
+        .filter((r) => r.error)
+        // Sanitized for the sticky (issue #58f): provider error bodies may
+        // echo request material. Full text stays in the Actions log above.
+        .map((r) => `- \`${r.agent}\`: ${sanitizeErrorDetail(r.error!)}`);
       // Consensus escalation (issue #56c, opt-in): findings confirmed by
       // >=2 independent agents escalate one severity before verdict math.
       if (review.verdict.consensus_escalation) {
@@ -1704,60 +1849,127 @@ export async function run(): Promise<void> {
               })
             );
             const prompt = buildVerifierPrompt(evidence);
-            try {
-              const r = await runTextAgentWithFallback({
-                agentName: `${review.id}:verifier`,
-                providerName: review.main.provider,
-                provider: providerDef,
-                system: prompt.system,
-                user: prompt.user,
-                keys,
-                sessionId,
-                deadlineAt,
-                runBudget,
-                agentBudget: createTokenBudget(maxTokensPerAgent),
-                runCostBudget,
-                maxOutputTokens: Math.min(maxOutputTokens, 1200),
-              });
+            const verifierOpts = {
+              agentName: `${review.id}:verifier`,
+              system: prompt.system,
+              user: prompt.user,
+              keys,
+              sessionId,
+              deadlineAt,
+              runBudget,
+              runCostBudget,
+              maxOutputTokens: Math.min(maxOutputTokens, 1200),
+            };
+            const recordVerifierSpend = (
+              r: Awaited<ReturnType<typeof runTextAgentWithFallback>>,
+              provider: ProviderConfig
+            ) => {
               if (r.attempts > 0 || r.usage) {
                 verificationSpends.push({
                   agent: `${review.id}:verifier`,
                   model: r.model,
                   usage: r.usage,
-                  pricing: providerDef.pricing,
+                  pricing: r.legs?.[r.legs.length - 1]?.pricing ?? provider.pricing,
                   seconds: r.seconds,
                   attempts: r.attempts,
                   startedAt: r.startedAt,
                   endedAt: r.endedAt,
                 });
               }
+            };
+            const applyVerifierResult = (
+              text: string,
+              label: string,
+              droppedNotePrefix: string
+            ): boolean => {
+              const verdicts = parseVerifierVerdicts(text);
+              if (verdicts.length === 0) {
+                logWarning(`Review ${review.id}: ${label} returned no parseable verdicts; keeping all findings.`);
+                return false;
+              }
+              const applied = applyVerifierVerdicts(findings, targets, verdicts);
+              if (applied.dropped.length > 0) {
+                findings = applied.findings;
+                logInfo(
+                  `Review ${review.id}: ${label} dropped ${applied.dropped.length} finding(s): ` +
+                    applied.dropped
+                      .map((d) => `${d.finding.file}:${d.finding.line ?? "?"} — ${d.reason}`)
+                      .join("; ")
+                );
+                verificationNotes.push(
+                  `${droppedNotePrefix} dropped ${applied.dropped.length} finding(s): ` +
+                    applied.dropped
+                      .map((d) => `\`${d.finding.file}:${d.finding.line ?? "?"}\` (${d.reason})`)
+                      .join("; ")
+                );
+              } else {
+                logInfo(`Review ${review.id}: ${label} kept all ${targets.length} checked finding(s).`);
+              }
+              return true;
+            };
+            let verificationFailed = false;
+            try {
+              const r = await runTextAgentWithFallback({
+                ...verifierOpts,
+                providerName: review.main.provider,
+                provider: providerDef,
+                agentBudget: createTokenBudget(maxTokensPerAgent),
+              });
+              recordVerifierSpend(r, providerDef);
               if (r.outcome === "ok" && r.text.trim()) {
-                const verdicts = parseVerifierVerdicts(r.text);
-                const applied = applyVerifierVerdicts(findings, targets, verdicts);
-                if (applied.dropped.length > 0) {
-                  findings = applied.findings;
-                  logInfo(
-                    `Review ${review.id}: verifier dropped ${applied.dropped.length} finding(s): ` +
-                      applied.dropped
-                        .map((d) => `${d.finding.file}:${d.finding.line ?? "?"} — ${d.reason}`)
-                        .join("; ")
-                  );
-                  verificationNotes.push(
-                    `> 🔎 \`${review.id}\`: verifier dropped ${applied.dropped.length} finding(s): ` +
-                      applied.dropped
-                        .map((d) => `\`${d.finding.file}:${d.finding.line ?? "?"}\` (${d.reason})`)
-                        .join("; ")
-                  );
-                } else {
-                  logInfo(`Review ${review.id}: verifier kept all ${targets.length} checked finding(s).`);
+                if (!applyVerifierResult(r.text, "verifier", `> 🔎 \`${review.id}\`: verifier`)) {
+                  verificationFailed = true;
                 }
               } else {
+                verificationFailed = true;
                 logWarning(`Review ${review.id}: verifier returned no usable verdict; keeping all findings.`);
               }
             } catch (e) {
+              verificationFailed = true;
               logWarning(
                 `Review ${review.id}: verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
               );
+            }
+            // R6 escalation on failed verification: retry the same bounded
+            // verifier evidence with the stronger provider, within budget.
+            if (
+              verificationFailed &&
+              escalationCfg?.triggers.includes("verification-failed") &&
+              escalationProvider
+            ) {
+              logWarning(
+                `Review ${review.id}: first verifier failed; retrying with escalation provider ${escalationCfg.to}`
+              );
+              try {
+                const r2 = await runTextAgentWithFallback({
+                  ...verifierOpts,
+                  providerName: escalationCfg.to,
+                  provider: escalationProvider,
+                  agentBudget: createTokenBudget(maxTokensPerAgent),
+                });
+                recordVerifierSpend(r2, escalationProvider);
+                if (
+                  r2.outcome === "ok" &&
+                  r2.text.trim() &&
+                  applyVerifierResult(
+                    r2.text,
+                    "escalated verifier",
+                    `> 🔎 \`${review.id}\`: escalated verifier`
+                  )
+                ) {
+                  routingNotes.push(
+                    `> 🚀 \`${review.id}\`: verifier escalated to \`${escalationCfg.to}\` after first verifier failed`
+                  );
+                } else if (r2.outcome !== "ok" || !r2.text.trim()) {
+                  logWarning(
+                    `Review ${review.id}: escalated verifier returned ${r2.outcome}; keeping all findings.`
+                  );
+                }
+              } catch (e) {
+                logWarning(
+                  `Review ${review.id}: escalated verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
+                );
+              }
             }
           }
         }
