@@ -9,7 +9,8 @@ const config = {
   organizationName: "sankara-sabapathy",
   projectName: "openreview",
   onBrokenLinks: "throw",
-  markdown: { hooks: { onBrokenMarkdownLinks: "warn" } },
+  markdown: { mermaid: true, hooks: { onBrokenMarkdownLinks: "warn" } },
+  themes: ["@docusaurus/theme-mermaid"],
   presets: [
     [
       "classic",

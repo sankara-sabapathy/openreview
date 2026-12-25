@@ -7,6 +7,22 @@ OpenReview gives agents more than the raw diff without letting context or
 retrieval costs run away. All of these features are deterministic pre/post
 steps; only the reviewer/verifier calls use provider tokens.
 
+```mermaid
+flowchart LR
+  Diff["PR diff"] --> Triage{"Effort triage"}
+  Triage -->|"docs / lockfiles only"| Frugal["frugal: main only"]
+  Triage -->|"ordinary code / config"| Standard["standard: configured agents"]
+  Triage -->|"sensitive paths or large diff"| Deep["deep: all agents + extended analyzers"]
+  Frugal --> Context["Context builder + analyzer evidence"]
+  Standard --> Context
+  Deep --> Context
+  Context --> Agents["Agent calls"]
+  Agents --> Verify{"Verification eligible?"}
+  Verify -->|"deep or always + targets"| Verifier["Bounded read-only verifier"]
+  Verify -->|"off / no targets"| Done["Findings"]
+  Verifier --> Done
+```
+
 ## Diff batching
 
 When a review's scoped diff is longer than `defaults.max_diff_chars`, its files

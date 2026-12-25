@@ -2,6 +2,19 @@
 
 Define parallel `reviews[]`, each with `if_paths`, `main`, `subagents[]`, `verdict{mode,min_severity}`.
 
+```mermaid
+flowchart TD
+  Diff["Scoped PR diff"] --> Scope["Apply review if_paths"]
+  Scope --> S1["Subagent: correctness"]
+  Scope --> S2["Subagent: performance"]
+  S1 --> Dedupe["Collapse duplicate subagent findings"]
+  S2 --> Dedupe
+  Dedupe --> Main["main synthesizer<br/>keep / merge / dismiss / add"]
+  Main --> Ballot["Per-agent ballots<br/>strategy: any / all / majority"]
+  Ballot --> Global["global_verdict<br/>any_blocking / max_severity / majority"]
+  Global --> Out["Sticky summary + inline findings + check"]
+```
+
 ```yaml
 reviews:
   - id: security-strict # runs only on sensitive paths…

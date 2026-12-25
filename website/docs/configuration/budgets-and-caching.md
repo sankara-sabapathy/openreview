@@ -6,6 +6,22 @@ sidebar_label: Budgets & caching
 OpenReview bounds latency, tokens, and dollar spend before calls start, and
 reduces repeated-call cost with prompt caching and fallback/escalation routing.
 
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant L as Run + agent + USD ledgers
+  participant P as Provider
+  A->>L: Estimate input tokens + input cost
+  alt Fits remaining budget
+    L-->>A: Reserve input + clamp output ceiling
+    A->>P: Request with remaining budget
+    P-->>A: Response + usage
+    A->>L: Release reservation, charge actual spend
+  else Budget exhausted
+    L-->>A: Skip call as budget-exhausted
+  end
+```
+
 ## Runtime and token budgets
 
 A run's worst case is `reviews × agents × (1 + retries) × timeout_s`; the shipped
@@ -69,6 +85,21 @@ defaults:
   replace unless they set their own.
 
 ## Model fallback
+
+```mermaid
+flowchart TD
+  Start["Call configured model"] --> Result{"Call result"}
+  Result -->|success| Done["Use response"]
+  Result -->|"model error or exhausted retries"| Fallback{"fallback_models left?"}
+  Fallback -->|yes| Next["Try next model"] --> Start
+  Fallback -->|no| Fail["Agent failed"]
+  Done --> Esc{"Escalation trigger enabled?"}
+  Esc -->|"no / disabled"| Final["Continue review"]
+  Esc -->|"high-risk / low-confidence / analyzer-findings"| Strong["Escalated main pass"]
+  Esc -->|verification-failed| Retry["Escalated verifier retry"]
+  Strong --> Final
+  Retry --> Final
+```
 
 Free and preview models are retired without notice. `fallback_models` lists up
 to 5 models to try, in order, on the same `base_url` and key:
@@ -149,6 +180,13 @@ How it runs:
   standard vs escalated paths.
 
 ## Prompt caching
+
+```mermaid
+flowchart LR
+  Prefix["Shared prefix<br/>system + diff + context"] --> Warm["Warm-up call<br/>writes provider cache"]
+  Warm --> Fan["Same-model siblings<br/>read cached prefix"]
+  Fan --> Tail["Per-agent tail<br/>instructions + schema + findings"]
+```
 
 Every call is laid out for provider prefix caching: shared system contract,
 diff block, optional context block, then role-specific instructions/schema/
