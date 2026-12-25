@@ -85,11 +85,13 @@ Minimal (OpenCode Go subscription):
 
 ```yaml
 version: 1
+defaults:
+  max_output_tokens: 64000
 providers:
   go:
     protocol: openai-chat
-    model: glm-5.3-flash
-    base_url: https://opencode.ai/zen/go/v1
+    model: hy4-flash
+    base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
 reviews:
   - id: general
@@ -105,6 +107,19 @@ config needs — the workflow `uses:` ref selects the release, the yaml only set
 floor), `defaults`, `providers{}`, `reviews[]`, `global_verdict`. Per-review
 `strategy` (`any|all|majority`) resolves multi-provider disagreement by ballot —
 see [Multi-review](./multi-review).
+
+## Benchmarks
+
+OpenReview ships a fixed 12-case benchmark (10 seeded-bug cases + 2 clean
+controls) scoring precision, recall, F1, tokens, and latency. Published results
+live in [`benchmark/reports/`](./benchmark/reports):
+
+- [2026-12-25 — DeepSeek V4.1 Flash baseline vs Muse Ember escalation](./benchmark/reports/2026-12-25-escalation-ab.md):
+  baseline **100% recall** (11/11), **50.0% precision**, **66.7% F1**; forced
+  escalation added calls/tokens and lowered precision, so escalation stays opt-in/off
+  by default.
+- Method + how to reproduce: [`benchmark/README.md`](./benchmark/README.md) and
+  [docs: Benchmarks & results](https://sankara-sabapathy.github.io/openreview/docs/benchmarks).
 
 ## BYOK
 
