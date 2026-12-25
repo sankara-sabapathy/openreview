@@ -1988,8 +1988,8 @@ export async function run(): Promise<void> {
             const runInvestigatorFlow = async (
               triggers: InvestigatorTrigger[],
               reasons: string[]
-            ): Promise<void> => {
-              if (!investigatorCfg || !invProviderDef) return;
+            ): Promise<boolean> => {
+              if (!investigatorCfg || !invProviderDef) return false;
               logInfo(`Review ${review.id}: investigator (${reasons.join("; ")})`);
               const inv = await runInvestigator({
                 agentName: `${review.id}:investigator`,
@@ -2016,15 +2016,16 @@ export async function run(): Promise<void> {
                   routingNotes.push(
                     `> 🕵️ \`${review.id}\`: investigator (${reasons.join("; ")}) — ${inv.rounds} round(s), ${inv.toolCalls} tool call(s)`
                   );
+                  return true;
                 }
-              } else {
-                logWarning(
-                  `Review ${review.id}: investigator did not produce verdicts (${inv.outcome}${inv.error ? `: ${sanitizeErrorDetail(inv.error, 120)}` : ""}); keeping all findings.`
-                );
-                verificationNotes.push(
-                  `> 🕵️ \`${review.id}\`: investigator did not complete (${inv.outcome}); kept findings`
-                );
               }
+              logWarning(
+                `Review ${review.id}: investigator did not produce verdicts (${inv.outcome}${inv.error ? `: ${sanitizeErrorDetail(inv.error, 120)}` : ""}); falling back to verifier.`
+              );
+              verificationNotes.push(
+                `> 🕵️ \`${review.id}\`: investigator did not complete (${inv.outcome}); falling back to verifier`
+              );
+              return false;
             };
 
             let investigatorHandled = false;
@@ -2040,8 +2041,7 @@ export async function run(): Promise<void> {
                 crossFile,
               });
               if (decision.run) {
-                investigatorHandled = true;
-                await runInvestigatorFlow(decision.triggers, decision.reasons);
+                investigatorHandled = await runInvestigatorFlow(decision.triggers, decision.reasons);
               }
             }
             if (!investigatorHandled) {
@@ -2075,8 +2075,7 @@ export async function run(): Promise<void> {
                 investigatorCfg.triggers.includes("verification-failed") &&
                 invProviderDef
               ) {
-                investigatorHandled = true;
-                await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
+                investigatorHandled = await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
               }
               // R6 escalation on failed verification: retry the same bounded
               // verifier evidence with the stronger provider, within budget.

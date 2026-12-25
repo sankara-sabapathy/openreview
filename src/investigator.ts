@@ -19,6 +19,7 @@ import {
   type TokenBudget,
   type CostBudget,
   type Usage,
+  type AgentOutcome,
 } from "./providers.js";
 import type { Finding } from "./providers.js";
 import type { Risk } from "./routing.js";
@@ -189,13 +190,15 @@ function replyObject(raw: string): Record<string, unknown> | null {
 export function parseInvestigatorReply(raw: string): InvestigatorReply | null {
   const obj = replyObject(raw);
   if (!obj) return null;
-  if (Array.isArray(obj.verdicts)) {
+  const hasVerdicts = Array.isArray(obj.verdicts);
+  const hasTools = Array.isArray(obj.tool_calls);
+  // Ambiguous replies (both final verdicts and more tool requests) are
+  // rejected rather than silently ignoring one half.
+  if (hasVerdicts === hasTools) return null;
+  if (hasVerdicts) {
     return { kind: "verdicts", verdicts: parseVerifierVerdicts(JSON.stringify({ verdicts: obj.verdicts })) };
   }
-  if (Array.isArray(obj.tool_calls)) {
-    return { kind: "tools", toolCalls: obj.tool_calls };
-  }
-  return null;
+  return { kind: "tools", toolCalls: obj.tool_calls as unknown[] };
 }
 
 export type InvestigatorSpend = {
@@ -207,6 +210,8 @@ export type InvestigatorSpend = {
   attempts: number;
   startedAt: number;
   endedAt: number;
+  /** Provider outcome for this round (ok vs error/budget/skip). */
+  outcome: AgentOutcome;
 };
 
 export type InvestigatorOutcome = "ok" | "no-verdicts" | "error" | "skipped-no-key" | "budget-exhausted";
@@ -251,7 +256,7 @@ function recordSpend(
   spends: InvestigatorSpend[],
   agent: string,
   provider: ProviderConfig,
-  r: Pick<TextResult, "model" | "usage" | "legs" | "seconds" | "attempts" | "startedAt" | "endedAt">
+  r: Pick<TextResult, "model" | "usage" | "legs" | "seconds" | "attempts" | "startedAt" | "endedAt" | "outcome">
 ): void {
   if (r.attempts > 0 || r.usage) {
     spends.push({
@@ -263,6 +268,7 @@ function recordSpend(
       attempts: r.attempts,
       startedAt: r.startedAt,
       endedAt: r.endedAt,
+      outcome: r.outcome,
     });
   }
 }
@@ -286,6 +292,7 @@ function recordFailedSpend(
     attempts: failed.attempts,
     startedAt: failed.startedAt,
     endedAt: failed.endedAt,
+    outcome: failed.lastError && failed.lastError.includes("budget") ? "budget-exhausted" : "error",
   });
 }
 
@@ -325,6 +332,8 @@ export async function runInvestigator(opts: RunInvestigatorOpts): Promise<Invest
     rounds = round;
     let r: TextResult;
     try {
+      // The per-agent budget is intentionally shared across investigator
+      // rounds so max_tokens_per_agent bounds the whole loop, like batches.
       r = await call({
         agentName: opts.agentName,
         providerName: opts.providerName,

@@ -448,8 +448,8 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         const runInvestigatorFlow = async (
           triggers: InvestigatorTrigger[],
           reasons: string[]
-        ): Promise<void> => {
-          if (!investigatorCfg || !invProviderDef) return;
+        ): Promise<boolean> => {
+          if (!investigatorCfg || !invProviderDef) return false;
           const inv = await runInvestigator({
             agentName: `${review.id}:investigator`,
             providerName: invProviderName,
@@ -477,22 +477,16 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
               model: spend.model,
               role: "investigator",
               synthesis: false,
-              outcome:
-                inv.outcome === "ok"
-                  ? "ok"
-                  : inv.outcome === "budget-exhausted"
-                    ? "budget-exhausted"
-                    : inv.outcome === "skipped-no-key"
-                      ? "skipped-no-key"
-                      : "error",
+              outcome: spend.outcome,
               seconds: spend.seconds,
               attempts: spend.attempts,
               usage: spend.usage,
               pricing: spend.pricing,
-              ...(inv.outcome !== "ok" && inv.error ? { error: inv.error } : {}),
+              ...(spend.outcome !== "ok" && inv.error ? { error: inv.error } : {}),
             });
           }
-          if (inv.outcome === "ok") applyVerdicts(inv.verdicts);
+          if (inv.outcome === "ok" && applyVerdicts(inv.verdicts)) return true;
+          return false;
         };
 
         let investigatorHandled = false;
@@ -508,8 +502,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             crossFile,
           });
           if (decision.run) {
-            investigatorHandled = true;
-            await runInvestigatorFlow(decision.triggers, decision.reasons);
+            investigatorHandled = await runInvestigatorFlow(decision.triggers, decision.reasons);
           }
         }
         if (!investigatorHandled) {
@@ -539,8 +532,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             investigatorCfg.triggers.includes("verification-failed") &&
             invProviderDef
           ) {
-            investigatorHandled = true;
-            await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
+            investigatorHandled = await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
           }
           if (
             verificationFailed &&

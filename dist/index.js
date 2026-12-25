@@ -50594,13 +50594,16 @@ function parseInvestigatorReply(raw) {
     const obj = replyObject(raw);
     if (!obj)
         return null;
-    if (Array.isArray(obj.verdicts)) {
+    const hasVerdicts = Array.isArray(obj.verdicts);
+    const hasTools = Array.isArray(obj.tool_calls);
+    // Ambiguous replies (both final verdicts and more tool requests) are
+    // rejected rather than silently ignoring one half.
+    if (hasVerdicts === hasTools)
+        return null;
+    if (hasVerdicts) {
         return { kind: "verdicts", verdicts: parseVerifierVerdicts(JSON.stringify({ verdicts: obj.verdicts })) };
     }
-    if (Array.isArray(obj.tool_calls)) {
-        return { kind: "tools", toolCalls: obj.tool_calls };
-    }
-    return null;
+    return { kind: "tools", toolCalls: obj.tool_calls };
 }
 function recordSpend(spends, agent, provider, r) {
     if (r.attempts > 0 || r.usage) {
@@ -50613,6 +50616,7 @@ function recordSpend(spends, agent, provider, r) {
             attempts: r.attempts,
             startedAt: r.startedAt,
             endedAt: r.endedAt,
+            outcome: r.outcome,
         });
     }
 }
@@ -50631,6 +50635,7 @@ function recordFailedSpend(spends, agent, provider, e) {
         attempts: failed.attempts,
         startedAt: failed.startedAt,
         endedAt: failed.endedAt,
+        outcome: failed.lastError && failed.lastError.includes("budget") ? "budget-exhausted" : "error",
     });
 }
 /** Run the bounded investigator loop. Any failure returns no verdicts (keep-all fail-safe). */
@@ -50667,6 +50672,8 @@ async function runInvestigator(opts) {
         rounds = round;
         let r;
         try {
+            // The per-agent budget is intentionally shared across investigator
+            // rounds so max_tokens_per_agent bounds the whole loop, like batches.
             r = await call({
                 agentName: opts.agentName,
                 providerName: opts.providerName,
@@ -52377,7 +52384,7 @@ async function run() {
                         }
                         const runInvestigatorFlow = async (triggers, reasons) => {
                             if (!investigatorCfg || !invProviderDef)
-                                return;
+                                return false;
                             logInfo(`Review ${review.id}: investigator (${reasons.join("; ")})`);
                             const inv = await runInvestigator({
                                 agentName: `${review.id}:investigator`,
@@ -52402,12 +52409,12 @@ async function run() {
                             if (inv.outcome === "ok") {
                                 if (applyVerdicts(inv.verdicts, "investigator", `> 🕵️ \`${review.id}\`: investigator`)) {
                                     routingNotes.push(`> 🕵️ \`${review.id}\`: investigator (${reasons.join("; ")}) — ${inv.rounds} round(s), ${inv.toolCalls} tool call(s)`);
+                                    return true;
                                 }
                             }
-                            else {
-                                logWarning(`Review ${review.id}: investigator did not produce verdicts (${inv.outcome}${inv.error ? `: ${sanitizeErrorDetail(inv.error, 120)}` : ""}); keeping all findings.`);
-                                verificationNotes.push(`> 🕵️ \`${review.id}\`: investigator did not complete (${inv.outcome}); kept findings`);
-                            }
+                            logWarning(`Review ${review.id}: investigator did not produce verdicts (${inv.outcome}${inv.error ? `: ${sanitizeErrorDetail(inv.error, 120)}` : ""}); falling back to verifier.`);
+                            verificationNotes.push(`> 🕵️ \`${review.id}\`: investigator did not complete (${inv.outcome}); falling back to verifier`);
+                            return false;
                         };
                         let investigatorHandled = false;
                         if (investigatorCfg?.enabled && invProviderDef) {
@@ -52418,8 +52425,7 @@ async function run() {
                                 crossFile,
                             });
                             if (decision.run) {
-                                investigatorHandled = true;
-                                await runInvestigatorFlow(decision.triggers, decision.reasons);
+                                investigatorHandled = await runInvestigatorFlow(decision.triggers, decision.reasons);
                             }
                         }
                         if (!investigatorHandled) {
@@ -52451,8 +52457,7 @@ async function run() {
                                 investigatorCfg?.enabled &&
                                 investigatorCfg.triggers.includes("verification-failed") &&
                                 invProviderDef) {
-                                investigatorHandled = true;
-                                await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
+                                investigatorHandled = await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
                             }
                             // R6 escalation on failed verification: retry the same bounded
                             // verifier evidence with the stronger provider, within budget.

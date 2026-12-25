@@ -119,6 +119,10 @@ describe("investigator prompt and reply parsing", () => {
     assert.equal(verdict?.kind, "verdicts");
     assert.equal(parseInvestigatorReply("not json"), null);
     assert.equal(parseInvestigatorReply('{"foo":1}'), null);
+    assert.equal(
+      parseInvestigatorReply('{"tool_calls":[],"verdicts":[{"id":"V1","action":"keep","reason":"x"}]}'),
+      null
+    );
   });
 });
 
