@@ -42,6 +42,7 @@ import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
 import { planEffort, agentSignature } from "./routing.js";
 import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
 import { collectFindingEvidence } from "./tools.js";
+import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 import {
   parseCase, scoreCase, totals, renderReport, compareReport, DEFAULT_SCORE_OPTIONS,
@@ -144,7 +145,11 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         files.length === scopedFiles.length && files.every((f, i) => f === scopedFiles[i]);
       const diff = sameFiles ? scopedDiff : scopeDiff(files, parsed, inScope.length);
       const allowed = new Set(files);
-      const evidence = renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file)));
+      const repoMapChars = config.defaults.repo_map_chars ?? 0;
+      const repoMap = repoMapChars > 0 ? buildRepoMap(repoRoot, repoIndex.files, { focusFiles: files, maxChars: repoMapChars }).text : "";
+      const evidence = [renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file))), repoMap]
+        .filter(Boolean)
+        .join("\n\n");
       const contextBlock = buildContextBlock({
         repoRoot,
         scopedFiles: files,

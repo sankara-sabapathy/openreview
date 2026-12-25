@@ -637,6 +637,9 @@ export const OpenReviewConfig = z.object({
       // Optional repo memory file with reviewed suppression regexes (R4).
       // Empty string disables. Only `suppress` entries are read.
       memory_file: z.string().default(".github/openreview-memory.yml"),
+      // Optional compact repo-map evidence in context (R5): max chars, 0 = off.
+      // Bounded scan/ranking by references from changed files; experimental.
+      repo_map_chars: z.number().int().nonnegative().default(0),
       max_context_chars: z.number().int().nonnegative().default(20000),
       context_mode: z.enum(["auto", "full", "off"]).optional(),
       // Legacy alias; when unset, context_mode defaults to auto.

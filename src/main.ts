@@ -44,6 +44,7 @@ import { labelFindings, renderPriorFindings, mergeSynthesis, type Synthesis } fr
 import { planEffort, agentSignature, reviewSignature } from "./routing.js";
 import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
 import { collectFindingEvidence } from "./tools.js";
+import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 
 const CONFIG_CANDIDATES = [
@@ -1089,6 +1090,7 @@ export async function run(): Promise<void> {
     // built once, cache flags are settled across all reviews, and one warm-up
     // call writes each shared prefix before siblings read it.
     const sharedViews = new Map<string, ReviewView>();
+    const sharedRepoMaps = new Map<string, string>();
     const sharedAnalyzers = new Map<string, Finding[]>();
     const cacheWarmGate = new CacheWarmGate();
     const cacheCoordinator = new CachePlanCoordinator(uniqueReviews.length);
@@ -1219,6 +1221,22 @@ export async function run(): Promise<void> {
         ]);
         const cachedView = sharedViews.get(viewKey);
         if (cachedView) return cachedView;
+        const repoMapChars = config.defaults.repo_map_chars ?? 0;
+        let repoMap = "";
+        if (repoMapChars > 0) {
+          const mapKey = `${repoMapChars}|${files.slice().sort().join("\n")}`;
+          const cachedMap = sharedRepoMaps.get(mapKey);
+          if (cachedMap !== undefined) repoMap = cachedMap;
+          else {
+            const res = buildRepoMap(process.cwd(), repoIndex.files, { focusFiles: files, maxChars: repoMapChars });
+            repoMap = res.text;
+            sharedRepoMaps.set(mapKey, repoMap);
+            if (repoMap)
+              logDebug(
+                `Review ${label}: repo map ${repoMap.length} chars from ${res.filesScanned} file(s), ${res.bytesScanned} bytes scanned`
+              );
+          }
+        }
         const viewDiff = scopeDiff(files, useParsed, baseFiles.length);
         let batches: { diff: string; files: string[] }[];
         if (viewDiff.length <= maxDiffChars) {
@@ -1254,7 +1272,9 @@ export async function run(): Promise<void> {
         logDebug(`Review ${label}: ${files.length}/${baseFiles.length} scoped file(s) sent (${viewDiff.length} chars)`);
         const contexts = batches.map((batch) => {
           const allowed = new Set(batch.files);
-          const evidence = renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file)));
+          const evidence = [renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file))), repoMap]
+            .filter(Boolean)
+            .join("\n\n");
           return buildContextBlock({
             repoRoot: process.cwd(),
             scopedFiles: batch.files,
