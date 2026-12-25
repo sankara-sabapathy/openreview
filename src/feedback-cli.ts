@@ -9,12 +9,15 @@
  * wrappers, or arrays of either. Directories are scanned recursively for
  * `.json` files, sorted for deterministic output.
  */
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { lstat, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { renderFeedbackRollup, rollupFeedback } from "./feedback.js";
 
 async function listJson(path: string): Promise<string[]> {
-  const info = await stat(path);
+  const info = await lstat(path);
+  // Never follow symlinks: artifact dirs can contain link loops or point
+  // outside the downloaded bundle.
+  if (info.isSymbolicLink()) return [];
   if (info.isFile()) return path.endsWith(".json") ? [path] : [];
   if (!info.isDirectory()) return [];
   const entries = await readdir(path, { withFileTypes: true });

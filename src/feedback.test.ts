@@ -77,11 +77,14 @@ describe("feedback rollup and repo memory (R4)", () => {
     assert.match(md, /\| `\^a\.ts noise` \| 2 \|/);
   });
 
-  it("rolls up empty feedback safely", () => {
+  it("rolls up empty feedback safely and counts inline-only signals", () => {
     const r = rollupFeedback([]);
     assert.equal(r.runs, 0);
     assert.equal(r.acceptanceRate, null);
     assert.match(renderFeedbackRollup(r), /Runs: 0/);
+    const inlineOnly = rollupFeedback([{ inline: 2, suggestedSuppress: ["^x noise"] }]);
+    assert.equal(inlineOnly.runs, 1);
+    assert.equal(inlineOnly.runsWithSignals, 1);
   });
 
   it("parses only valid suppress regexes from memory YAML", () => {

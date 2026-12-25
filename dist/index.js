@@ -48049,8 +48049,10 @@ function rollupFeedback(inputs) {
         positive += p;
         negative += neg;
         replies += rep;
-        inline += r.inline ?? 0;
-        if (re > 0 || rep > 0)
+        const inlineCount = r.inline ?? 0;
+        const suggestCount = (r.suggestedSuppress ?? []).length;
+        inline += inlineCount;
+        if (re > 0 || rep > 0 || inlineCount > 0 || suggestCount > 0)
             runsWithSignals++;
         for (const [k, v] of Object.entries(r.byReaction ?? {})) {
             byReaction[k] = (byReaction[k] ?? 0) + v;
