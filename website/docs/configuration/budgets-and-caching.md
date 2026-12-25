@@ -8,18 +8,25 @@ reduces repeated-call cost with prompt caching and fallback/escalation routing.
 
 ```mermaid
 sequenceDiagram
-  participant A as Agent
-  participant L as Run + agent + USD ledgers
+  participant A as Agent attempt
+  participant L as Ledgers - run, per-agent, USD, deadline
   participant P as Provider
-  A->>L: Estimate input tokens + input cost
-  alt Fits remaining budget
-    L-->>A: Reserve input + clamp output ceiling
-    A->>P: Request with remaining budget
-    P-->>A: Response + usage
-    A->>L: Release reservation, charge actual spend
-  else Budget exhausted
-    L-->>A: Skip call as budget-exhausted
+
+  A->>L: Estimate input tokens and input cost
+  Note over A,L: Retries, batches, fallback legs, and escalation share these ledgers
+  alt Estimated input plus one output token fits
+    L-->>A: Reserve input, clamp output to what remains
+    A->>P: Request with the clamped output ceiling
+    P-->>A: Response plus reported usage
+    alt Usage reported
+      A->>L: Release reservation, charge actual spend
+    else Usage omitted or attempt failed
+      A->>L: Release reservation, charge conservative estimate
+    end
+  else Runtime spent, or no budget left
+    L-->>A: Skip call as budget-exhausted - agent casts no ballot
   end
+  Note over A,L: A skipped call never becomes a pass - the run continues degraded
 ```
 
 ## Runtime and token budgets
@@ -88,17 +95,39 @@ defaults:
 
 ```mermaid
 flowchart TD
-  Start["Call configured model"] --> Result{"Call result"}
-  Result -->|success| Done["Use response"]
-  Result -->|"model error or exhausted retries"| Fallback{"fallback_models left?"}
-  Fallback -->|yes| Next["Try next model"] --> Start
-  Fallback -->|no| Fail["Agent failed"]
-  Done --> Esc{"Escalation trigger enabled?"}
-  Esc -->|"no / disabled"| Final["Continue review"]
-  Esc -->|"high-risk / low-confidence / analyzer-findings"| Strong["Escalated main pass"]
-  Esc -->|verification-failed| Retry["Escalated verifier retry"]
-  Strong --> Final
-  Retry --> Final
+  subgraph ChainStep ["Model chain - same base_url and key, in order"]
+    CALL["Call the current model<br/>attempts bounded by its retries setting"]
+    RES{"Call result?"}
+    USE["Use the response"]
+    NEVER{"Auth error, or a reply that<br/>came back but would not parse?"}
+    NEXT{"Another fallback_models<br/>step left?"}
+    FAIL["Agent failed<br/>last model keeps its full retries"]
+    CALL --> RES
+    RES -->|"success"| USE
+    RES -->|"any error"| NEVER
+    NEVER -->|"yes - no fallback"| FAIL
+    NEVER -->|"no"| NEXT
+    NEXT -->|"yes"| CALL
+    NEXT -->|"no"| FAIL
+  end
+
+  subgraph EscStep ["Why the chain moves on - and escalation after the first pass"]
+    WHY1["Immediate: model unavailable, not found,<br/>HTTP 402, quota or usage limit"]
+    WHY2["After retries: transient 5xx, 429, timeout, network<br/>Retry-After on 429 or 503 caps the wait at 60s"]
+    TRIG{"Escalation trigger fired?<br/>high-risk, low-confidence, analyzer findings,<br/>or verification-failed"}
+    MAINPASS["One stronger main pass<br/>synthesizer if findings exist, plain reviewer if none"]
+    VERRETRY["Verifier-only retry<br/>same bounded evidence, stronger provider"]
+    KEEPGO["First-pass findings stand<br/>failed or skipped escalation changes nothing"]
+    TRIG -->|"high-risk, low-confidence,<br/>or analyzer-findings"| MAINPASS
+    TRIG -->|"verification-failed"| VERRETRY
+    MAINPASS --> KEEPGO
+    VERRETRY --> KEEPGO
+  end
+
+  WHY1 -. "model-level error" .-> NEXT
+  WHY2 -. "transient error, retries spent" .-> NEXT
+  USE --> TRIG
+  TRIG -->|"disabled or no trigger"| KEEPGO
 ```
 
 Free and preview models are retired without notice. `fallback_models` lists up
@@ -182,10 +211,35 @@ How it runs:
 ## Prompt caching
 
 ```mermaid
-flowchart LR
-  Prefix["Shared prefix<br/>system + diff + context"] --> Warm["Warm-up call<br/>writes provider cache"]
-  Warm --> Fan["Same-model siblings<br/>read cached prefix"]
-  Fan --> Tail["Per-agent tail<br/>instructions + schema + findings"]
+flowchart TD
+  subgraph LayoutStep ["Prompt layout - byte-identical shared prefix first"]
+    SYS["System contract"]
+    DIFF["Diff block<br/>marked cacheable only when reused"]
+    CTX["Context block<br/>marked only when 2+ same-model calls use it"]
+    TAIL["Per-agent tail<br/>instructions, schema, findings, reminders"]
+    SYS --> DIFF --> CTX --> TAIL
+  end
+
+  subgraph WarmStep ["Warm once, then fan out"]
+    GROUP{"Same-model group<br/>sharing one prefix?"}
+    WARM["One call runs first<br/>writes the provider cache"]
+    FAN["Siblings and synthesizer start after<br/>and read the cached prefix"]
+    LONE["Lone frugal call<br/>no cache markers, no cache-write premium"]
+    GROUP -->|"yes"| WARM --> FAN
+    GROUP -->|"no - ungrouped agents are not delayed"| LONE
+  end
+
+  subgraph GateStep ["Gateway reality check"]
+    REJ{"Gateway rejects cache_control<br/>with a 400 or 422 naming it?"}
+    RETRY["Warn once, retry that call<br/>without cache markers"]
+    OK["Cache reads and writes land in usage<br/>sticky Models footer and benchmark"]
+    REJ -->|"yes"| RETRY --> OK
+    REJ -->|"no, or markers silently stripped"| OK
+  end
+
+  TAIL --> GROUP
+  FAN --> REJ
+  LONE --> REJ
 ```
 
 Every call is laid out for provider prefix caching: shared system contract,

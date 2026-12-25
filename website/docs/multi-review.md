@@ -4,16 +4,53 @@ Define parallel `reviews[]`, each with `if_paths`, `main`, `subagents[]`, `verdi
 
 ```mermaid
 flowchart TD
-  Diff["Scoped PR diff"] --> Scope["Apply review if_paths"]
-  Scope --> S1["Subagent: correctness"]
-  Scope --> S2["Subagent: performance"]
-  S1 --> Dedupe["Collapse duplicate subagent findings"]
-  S2 --> Dedupe
-  Dedupe --> Main["main synthesizer<br/>keep / merge / dismiss / add"]
-  Main --> Ballot["Per-agent ballots<br/>strategy: any / all / majority"]
-  Ballot --> Global["global_verdict<br/>any_blocking / max_severity / majority"]
-  Global --> Out["Sticky summary + inline findings + check"]
+  subgraph ScopeStep ["Scope the review"]
+    DIFF["Full PR diff, parsed once"]
+    PATHS{"Files match this review<br/>if_paths?"}
+    NOTE["Scope note: withheld file count<br/>is named in the prompt"]
+    DIFF --> PATHS
+    PATHS -->|"yes - scoped diff only"| NOTE
+    PATHS -->|"no files in scope"| NOSCOPE["Review does not run<br/>and casts no ballot"]
+  end
+
+  subgraph AgentStep ["Agents run in parallel - budgeted per agent"]
+    FRUGAL{"Frugal effort or<br/>no subagents?"}
+    SUBS["Subagents: correctness, performance, ...<br/>each on its own if_paths subset"]
+    MAINP["main as a plain reviewer<br/>parallel mode, frugal, or no subagent findings"]
+    WARM["Same-model siblings share one<br/>cache warm-up call, then fan out"]
+    FRUGAL -->|"no"| SUBS
+    FRUGAL -->|"yes"| MAINP
+    SUBS --> WARM
+  end
+
+  subgraph SynthStep ["Synthesize - main_mode synthesize, the default"]
+    DEDUPE["Collapse duplicate subagent findings<br/>before main sees them"]
+    MAIN["main synthesizer<br/>keep, merge, dismiss with reason, or add misses<br/>writes the PR summary and per-file walkthrough"]
+    FALL["Synthesizer failed, unusable, or out of budget<br/>plain union of subagent findings, kept as reported"]
+    DEDUPE --> MAIN
+    MAIN -. "no usable synthesis" .-> FALL
+  end
+
+  subgraph VoteStep ["Ballots and verdicts"]
+    BALLOT["One ballot per agent that ran<br/>strategy any, all, or majority<br/>merged findings vote under every contributor"]
+    CONS["Optional consensus escalation<br/>findings confirmed by 2+ agents rise one severity"]
+    GLOBAL{"global_verdict strategy<br/>any_blocking or majority"}
+    BALLOT --> CONS --> GLOBAL
+  end
+
+  OUT["Sticky summary and walkthrough<br/>inline findings, suggested fixes, check"]
+
+  NOTE --> FRUGAL
+  WARM --> DEDUPE
+  MAINP --> BALLOT
+  MAIN -->|"final finding list"| BALLOT
+  FALL --> BALLOT
+  GLOBAL --> OUT
 ```
+
+Skipped or failed agents cast no ballot, and an agent that reviewed and found
+nothing votes `approve` — which is why the same three findings can approve
+under `all` or `majority` yet request changes under `any`.
 
 ```yaml
 reviews:

@@ -8,20 +8,58 @@ retrieval costs run away. All of these features are deterministic pre/post
 steps; only the reviewer/verifier calls use provider tokens.
 
 ```mermaid
-flowchart LR
-  Diff["PR diff"] --> Triage{"Effort triage"}
-  Triage -->|"docs / lockfiles only"| Frugal["frugal: main only"]
-  Triage -->|"ordinary code / config"| Standard["standard: configured agents"]
-  Triage -->|"sensitive paths or large diff"| Deep["deep: all agents + extended analyzers"]
-  Frugal --> Context["Context builder + analyzer evidence"]
-  Standard --> Context
-  Deep --> Context
-  Context --> Agents["Agent calls"]
-  Agents --> Verify{"Verification eligible?"}
-  Verify -->|"deep or always + targets"| Verifier["Bounded read-only verifier"]
-  Verify -->|"off / no targets"| Done["Findings"]
-  Verifier --> Done
+flowchart TD
+  subgraph TriageStep ["1 - Deterministic triage - no model call"]
+    DIFF["Scoped PR diff plus changed paths"]
+    RISK{"Risk signals<br/>sensitive paths, more than 400 changed lines,<br/>or docs, assets, and lockfiles only"}
+    FRU["low risk - frugal<br/>main only, subagents skipped"]
+    STA["medium risk - standard<br/>configured agents as written"]
+    DEE["high risk - deep<br/>all agents, extended analyzers, verify eligible"]
+    DIFF --> RISK
+    RISK -->|"docs and lockfiles only"| FRU
+    RISK -->|"ordinary code or config"| STA
+    RISK -->|"sensitive path or large diff"| DEE
+  end
+
+  subgraph PrepStep ["2 - Deterministic prep - shared per run, no tokens"]
+    BATCH["Rank files source first, lockfiles last<br/>pack batches that fit max_diff_chars"]
+    CTXMODE{"context_mode<br/>auto, full, or off"}
+    CTX["Per batch: hunk expansion or whole files,<br/>context_files and call-site excerpts<br/>capped by max_context_chars"]
+    MAP["Optional repo map - off by default<br/>bounded symbol scan, realpath contained"]
+    ANA["Analyzers on added lines<br/>secret rules always, deep adds SAST-style rules<br/>never executes code, never echoes a secret"]
+    BATCH --> CTXMODE
+    CTXMODE -->|"auto or full"| CTX
+    CTXMODE -->|"off"| SKIP["Diff only - no context block"]
+    CTX --> ANA
+    MAP -. "evidence block when enabled" .-> CTX
+  end
+
+  subgraph CallStep ["3 - Budgeted model calls"]
+    AGENTS["Agents review batch by batch<br/>analyzer evidence rides inside the context budget"]
+  end
+
+  subgraph VerifyStep ["4 - Bounded verification - read-only evidence only"]
+    ELIG{"Deep or verify always, with concrete<br/>medium or high model findings on lines?<br/>Not incremental, not a stale checkout"}
+    EVID["Local evidence per target: numbered lines,<br/>caller excerpts, related test names<br/>no shell, network, or child processes"]
+    VER["One verifier call, keep or drop with a reason<br/>only an explicit drop removes a finding"]
+    KEEP["Fail-safe: missing, failed, or unusable verifier<br/>keeps every finding unchanged"]
+    ELIG -->|"yes"| EVID --> VER
+    VER -->|"missing, failed, or unusable"| KEEP
+  end
+
+  FRU --> BATCH
+  STA --> BATCH
+  DEE --> BATCH
+  SKIP --> ANA
+  ANA --> AGENTS
+  AGENTS --> ELIG
+  ELIG -->|"off, no targets, or ineligible"| DONE["Findings continue to dedupe,<br/>suppression, and ballots"]
+  VER -->|"explicit drops applied"| DONE
+  KEEP -->|"all findings kept"| DONE
 ```
+
+Analyzer findings merge into the final list without a model call and are never
+sent to the verifier; verification applies only to model findings.
 
 ## Diff batching
 
