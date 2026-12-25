@@ -44,6 +44,16 @@ defaults:
   #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
   #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired; verification-failed retries the verifier
   #   min_confidence: 0.7 # escalate when any model finding is below this confidence
+  # Opt-in bounded evidence investigator: read-only tool loop replacing
+  # single-call verification when triggers fire; failures keep all findings.
+  # investigator:
+  #   enabled: false # default false
+  #   provider: opencode # optional; defaults to review main provider
+  #   triggers: [high-risk, low-confidence, cross-file, verification-failed]
+  #   min_confidence: 0.7 # low-confidence finding threshold
+  #   max_rounds: 2 # 1-3 model rounds
+  #   max_tool_calls: 6 # 1-12 read-only tool calls total
+  #   max_evidence_chars: 20000 # rendered evidence budget
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4
@@ -169,6 +179,10 @@ reviews:
     # escalation: # per-review override (replaces defaults.escalation object)
     #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
     #   triggers: [high-risk, low-confidence]
+    # investigator: # per-review override (replaces defaults.investigator object)
+    #   enabled: true
+    #   provider: opencode.flash
+    #   triggers: [high-risk, low-confidence, cross-file]
     # suppress: ["decided-pattern"] # rebutted items that must not resurrect (regex, file + comment)
     # Incremental re-review (issue #18): on synchronize, review head-vs-last-reviewed-SHA
     # and carry prior findings for fix validation instead of re-reviewing base..head.

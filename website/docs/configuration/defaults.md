@@ -42,6 +42,7 @@ the review schema supports that key.
 | `verify` | `auto` | Bounded verification: `auto` (deep effort only), `always`, or `off`. |
 | `max_verify_findings` | `5` | Max medium/high model findings checked by the verifier per review (`0` disables). |
 | `escalation` | unset | Optional model escalation router; see [Budgets and escalation](./budgets-and-caching#model-escalation-router). |
+| `investigator` | unset (disabled) | Optional bounded read-only evidence loop replacing single-call verification when triggers fire; see [Context and analysis](./context-and-analysis#opt-in-bounded-evidence-investigator). |
 
 ## Noise and feedback
 

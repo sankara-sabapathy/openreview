@@ -110,6 +110,7 @@ export function reviewSignature(review: ReviewConfig, defaults: OpenReviewConfig
     review.max_context_chars ?? defaults.max_context_chars ?? null,
     review.effort ?? defaults.effort ?? null,
     review.escalation ?? defaults.escalation ?? null,
+    review.investigator ?? defaults.investigator ?? null,
     review.suppress ?? null,
     review.incremental,
   ]);
