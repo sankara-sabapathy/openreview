@@ -1761,7 +1761,7 @@ export async function run(): Promise<void> {
               const prev = results[mainIdx];
               const mergedError = escalated.error ?? prev.error;
               results[mainIdx] = {
-                findings: findings.filter((f) => f.agent !== "analyzer"),
+                findings,
                 usage: addUsage(prev.usage, escalated.usage),
                 pricing: escalated.pricing ?? prev.pricing,
                 seconds: prev.seconds + escalated.seconds,
@@ -1769,7 +1769,7 @@ export async function run(): Promise<void> {
                 startedAt: prev.startedAt,
                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
                 outcome:
-                  findings.some((f) => f.agent !== "analyzer") && escalated.outcome !== "ok"
+                  findings.length > 0 && escalated.outcome !== "ok"
                     ? "ok"
                     : escalated.outcome,
                 agent: prev.agent,
