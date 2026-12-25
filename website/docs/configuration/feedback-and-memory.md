@@ -7,6 +7,19 @@ OpenReview captures reaction/reply signals from each run, can aggregate them
 across runs, and supports a small reviewed memory file for suppressing decided
 pattern classes.
 
+```mermaid
+flowchart LR
+  PR["Published PR comments"] --> Signals["Collect reactions + replies"]
+  Signals --> Run["Per-run rollup<br/>feedback output + step summary"]
+  Run --> Artifact["Store JSON artifact"]
+  Artifact --> CLI["feedback:rollup CLI"]
+  CLI --> Report["Weekly / cross-run report"]
+  Report -.->|human review| Memory[".github/openreview-memory.yml<br/>suppress regexes"]
+  Run -.->|net-negative inline finding| Suggest["Advisory suppression suggestion"]
+  Suggest -.->|human review| Memory
+  Memory --> Future["Future reviews apply suppression"]
+```
+
 ## Per-run feedback signal
 
 After publishing, OpenReview collects:

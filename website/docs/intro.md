@@ -9,6 +9,19 @@ Free, open-source, BYOK PR reviewer. Multi-review, any OpenAI/Anthropic-shaped p
 - Runner: GitHub Actions (your minutes, your keys)
 - Start: [Quickstart](./quickstart)
 
+## How a review runs
+
+```mermaid
+flowchart LR
+  PR["Pull request event"] --> WF["GitHub Actions workflow"]
+  WF --> Fetch["Fetch diff + metadata"]
+  Fetch --> Triage["Risk triage + config scope"]
+  Triage --> Ctx["Context + deterministic analyzers"]
+  Ctx --> Agents["Reviews and agents"]
+  Agents --> Verdict["Ballots + global verdict"]
+  Verdict --> Post["Sticky + inline comments + checks"]
+```
+
 ## Disclaimer
 
 OpenReview is MIT-licensed software provided as-is. You bring your own API keys,
