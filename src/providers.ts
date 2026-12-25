@@ -732,12 +732,22 @@ export function resolveDottedProvider(
  * budget is spent. Legacy plain-unknown names keep warn-and-skip at runtime.
  */
 export function assertProviderRefs(config: OpenReviewConfig): void {
-  for (const r of config.reviews) {
-    for (const a of [r.main, ...r.subagents]) {
-      if (hasOwn(config.providers, a.provider)) continue;
-      if (!a.provider.includes(".")) continue;
-      resolveDottedProvider(config.providers, a.provider);
+  const checkRef = (ref: string | undefined) => {
+    if (!ref || hasOwn(config.providers, ref)) return;
+    if (!ref.includes(".")) return;
+    resolveDottedProvider(config.providers, ref);
+  };
+  const checkEscalationRef = (ref: string | undefined) => {
+    if (!ref || hasOwn(config.providers, ref)) return;
+    if (!ref.includes(".")) {
+      throw new Error(`Unknown provider '${ref}' in escalation.to.`);
     }
+    resolveDottedProvider(config.providers, ref);
+  };
+  checkEscalationRef(config.defaults.escalation?.to);
+  for (const r of config.reviews) {
+    for (const a of [r.main, ...r.subagents]) checkRef(a.provider);
+    checkEscalationRef(r.escalation?.to);
   }
 }
 

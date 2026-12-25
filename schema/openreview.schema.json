@@ -38,6 +38,7 @@
         "analyzers": { "type": "boolean", "default": true, "description": "Run built-in deterministic analyzer rules (secrets/pattern scan) and merge exact findings into the review." },
         "verify": { "enum": ["auto", "always", "off"], "default": "auto", "description": "Bounded read-only finding verification: auto = deep effort only, always = whenever findings exist (model findings only), off = never." },
         "max_verify_findings": { "type": "integer", "minimum": 0, "maximum": 20, "default": 5, "description": "Maximum medium/high model findings sent to the verifier call per review." },
+        "escalation": { "$ref": "#/definitions/escalation", "description": "Opt-in escalation router: run the cheap first pass, then escalate to a stronger provider when deterministic triggers fire." },
         "context_mode": { "enum": ["auto", "full", "off"], "description": "How changed files are supplied as context: auto = enclosing-function/hunk excerpts (default), full = whole changed files, off = no context block." },
         "include_full_files": { "type": "boolean", "description": "Legacy alias for context_mode: true => full, false => auto when context_mode is not set." },
         "profile": { "enum": ["quiet", "balanced", "assertive"] },
@@ -111,6 +112,7 @@
           "strategy": { "enum": ["any", "all", "majority"] },
           "main_mode": { "enum": ["synthesize", "parallel"], "default": "synthesize" },
           "effort": { "enum": ["auto", "frugal", "standard", "deep"], "description": "Per-review effort override (defaults.effort is auto)." },
+          "escalation": { "$ref": "#/definitions/escalation", "description": "Per-review escalation override (wins over defaults.escalation)." },
           "main": { "$ref": "#/definitions/agent" },
           "subagents": { "type": "array", "items": { "$ref": "#/definitions/agent" } },
           "context_files": { "type": "array", "items": { "type": "string" } },
@@ -157,6 +159,22 @@
         "output": { "type": "number", "minimum": 0 },
         "cache_read": { "type": "number", "minimum": 0 },
         "cache_write": { "type": "number", "minimum": 0 }
+      }
+    },
+    "escalation": {
+      "type": "object",
+      "required": ["to"],
+      "description": "Opt-in model escalation router. Run the cheap configured agents first, then escalate the main reviewer/synthesizer to provider `to` on high-risk / low-confidence / analyzer-findings triggers; verification-failed retries a failed verifier call with `to`. All calls share the same budgets.",
+      "properties": {
+        "to": { "type": "string", "minLength": 1, "description": "Stronger provider ref (plain name or dotted models override, e.g. opencode.pro)." },
+        "triggers": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["high-risk", "low-confidence", "analyzer-findings", "verification-failed"] },
+          "default": ["high-risk", "low-confidence", "verification-failed"],
+          "description": "Deterministic reasons to escalate; default high-risk, low-confidence, verification-failed. high-risk / low-confidence / analyzer-findings escalate the main reviewer/synthesizer; verification-failed retries only the verifier call."
+        },
+        "min_confidence": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7, "description": "Escalate when any model finding has confidence below this threshold." }
       }
     },
     "fallback_models": {

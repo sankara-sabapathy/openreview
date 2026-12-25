@@ -18,7 +18,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { type OpenReviewConfig, type PricingConfig } from "./config.js";
+import { type OpenReviewConfig, type PricingConfig, type ProviderConfig } from "./config.js";
 import {
   resolveKeysFromEnv,
   runAgentWithFallback,
@@ -34,9 +34,11 @@ import {
   type Finding,
   type AgentOutcome,
   type Usage,
+  type ModelLeg,
+  type TokenBudget,
 } from "./providers.js";
-import type { Synthesis } from "./synthesis.js";
-import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges } from "./reviewer.js";
+import { labelFindings, renderPriorFindings, type Synthesis } from "./synthesis.js";
+import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges, validateFindingFiles, applySuppression } from "./reviewer.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
 import { loadConfig, planPromptCache, runReviewAgents } from "./main.js";
 import { planEffort, agentSignature } from "./routing.js";
@@ -44,6 +46,7 @@ import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./an
 import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
+import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
 import {
   parseCase, scoreCase, totals, renderReport, compareReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -55,7 +58,7 @@ type AgentRecord = {
   provider: string;
   model: string;
   /** "main" is the synthesizer in synthesize mode, or a peer in parallel mode. */
-  role: "main" | "subagent" | "verifier";
+  role: "main" | "subagent" | "verifier" | "escalated";
   synthesis: boolean;
   outcome: AgentOutcome;
   seconds: number;
@@ -93,6 +96,8 @@ type BenchTask = {
   error?: string;
   synthesis?: Synthesis;
   model: string;
+  pricing?: PricingConfig;
+  legs?: ModelLeg[];
 };
 
 async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string, sessionId: string): Promise<CaseRun> {
@@ -127,6 +132,15 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       : [];
     const providerFor = (a: { provider: string }) =>
       config.providers[a.provider] ?? resolveDottedProvider(config.providers, a.provider).config;
+    const providerByRef = (ref: string): ProviderConfig | undefined => {
+      if (config.providers[ref]) return config.providers[ref];
+      if (!ref.includes(".")) return undefined;
+      try {
+        return resolveDottedProvider(config.providers, ref).config;
+      } catch {
+        return undefined;
+      }
+    };
     const baseGroupOf = (a: { provider: string }) =>
       cacheGroupKey(providerFor(a), keys, process.env as any, sessionId);
     type BenchScope = {
@@ -190,28 +204,38 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const mainGroup = mainScope.group;
     const subGroups = subScopes.map((s) => s.group);
     const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
-    const makeTask = (scope: BenchScope, isMain: boolean, subFlags = { diff: false, context: false }) => {
+    const makeTask = (
+      scope: BenchScope,
+      isMain: boolean,
+      subFlags = { diff: false, context: false },
+      override?: { providerName: string; provider: ProviderConfig },
+      sharedAgentBudget?: TokenBudget
+    ) => {
       const a = scope.def;
-      const provider = providerFor(a);
-      const agentBudget = createTokenBudget(maxTokensPerAgent);
+      const provider = override?.provider ?? providerFor(a);
+      const providerName = override?.providerName ?? a.provider;
+      const agentBudget = sharedAgentBudget ?? createTokenBudget(maxTokensPerAgent);
       return async (priorFindings?: string): Promise<BenchTask> => {
         const t0 = Date.now();
-        const flags = isMain
-          ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
-          : subFlags;
+        const cacheFlags = override
+          ? { diff: false, context: false }
+          : isMain
+            ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
+            : subFlags;
         try {
           const r = await runAgentWithFallback({
-            agentName: a.name, providerName: a.provider, provider, instructions: a.instructions,
+            agentName: a.name, providerName, provider, instructions: a.instructions,
             diff: scope.diff, lang: config.defaults.lang ?? "en", keys,
             maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId,
             contextBlock: priorFindings !== undefined ? undefined : scope.contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
-            cacheDiff: flags.diff, cacheContext: flags.context,
+            cacheDiff: cacheFlags.diff, cacheContext: cacheFlags.context,
             runBudget, agentBudget, runCostBudget, maxOutputTokens,
           });
           return {
             findings: r.findings, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
-            startedAt: r.startedAt, endedAt: r.endedAt, outcome: r.outcome, synthesis: r.synthesis, model: r.model,
+            startedAt: r.startedAt, endedAt: r.endedAt, outcome: r.outcome, synthesis: r.synthesis,
+            model: r.model, pricing: provider.pricing, legs: r.legs,
           };
         } catch (e) {
           const failed = e instanceof AgentFailedError ? e : null;
@@ -220,12 +244,13 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             findings: [], usage: failed?.usageTotal ?? null,
             seconds: failed?.seconds ?? (now - t0) / 1000, attempts: failed?.attempts ?? 1,
             startedAt: failed?.startedAt ?? t0, endedAt: failed?.endedAt ?? now,
-            outcome: "error", error: (e as Error).message, model: provider.model,
+            outcome: "error", error: (e as Error).message, model: provider.model, pricing: provider.pricing,
           };
         }
       };
     };
-    const mainTask = makeTask(mainScope, true);
+    const mainAgentBudget = createTokenBudget(maxTokensPerAgent);
+    const mainTask = makeTask(mainScope, true, undefined, undefined, mainAgentBudget);
     const subEntries = subScopes.map((scope, i) => {
       const f = cachePlan.subs[i];
       return { thunk: makeTask(scope, false, f), warm: f.diff || f.context ? subGroups[i] : undefined };
@@ -235,7 +260,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
     // Same orchestrator as production: subagents fan out, then `main` verifies
     // and synthesizes their findings when main_mode is synthesize (default).
-    const { results, findings: merged } = await runReviewAgents({
+    const { results, findings: merged, synthesis } = await runReviewAgents({
       main: mainTask,
       subs: subTasks,
       synthesize,
@@ -246,11 +271,93 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     });
     let fs = mergeAnalyzerFindings(merged, analyzerFindings);
     if (review.verdict.deduplicate) fs = dedupeFindings(fs);
-    fs = applyNoiseControls(fs, resolveNoise({
+    const escalationCfg = review.escalation ?? config.defaults.escalation;
+    const escalationProvider = escalationCfg ? providerByRef(escalationCfg.to) : undefined;
+    if (escalationCfg && !escalationProvider) {
+      console.error(`${id}: escalation provider '${escalationCfg.to}' not found; escalation disabled.`);
+    }
+    const escalationRecords: AgentRecord[] = [];
+    const noise = resolveNoise({
       profile: review.profile ?? config.defaults.profile,
       min_confidence: review.min_confidence ?? config.defaults.min_confidence,
       max_findings: review.max_findings ?? config.defaults.max_findings,
-    })).visible;
+    });
+    // Match production grounding/suppression before the escalation decision
+    // (and before noise controls).
+    fs = validateFindingFiles(fs, scopedFiles).visible;
+    const suppressPatterns = review.suppress ?? config.defaults.suppress ?? [];
+    if (suppressPatterns.length > 0) fs = applySuppression(fs, suppressPatterns).visible;
+    if (escalationCfg && escalationProvider) {
+      const currentAnalyzer = fs.filter((f) => f.agent === "analyzer");
+      const noiseVisible = applyNoiseControls(fs, noise).visible;
+      const decision = decideEscalation(escalationCfg, {
+        risk: effortPlan.risk,
+        findings: noiseVisible.filter((f) => f.agent !== "analyzer"),
+        analyzerFindings: currentAnalyzer,
+      });
+      if (decision.escalate) {
+        const modelFindings = fs.filter((f) => f.agent !== "analyzer");
+        const useSynthesis = modelFindings.length > 0 || synthesis !== undefined;
+        const priorBlock = useSynthesis
+          ? renderPriorFindings(labelFindings(modelFindings))
+          : undefined;
+        const escTask = makeTask(
+          mainScope,
+          true,
+          { diff: false, context: false },
+          { providerName: escalationCfg.to, provider: escalationProvider },
+          mainAgentBudget
+        );
+        const escResult = await escTask(priorBlock);
+        const usable = escResult.outcome === "ok" || escResult.outcome === "no-findings";
+        if (usable) {
+          const mergedEsc = mergeEscalation({
+            priorFindings: fs,
+            analyzerFindings: currentAnalyzer,
+            escalatedFindings: escResult.findings,
+            escalatedSynthesis: escResult.synthesis,
+          });
+          fs = mergedEsc.findings;
+        }
+        // Benchmark accounting: record the escalation call(s) separately so
+        // calls/tokens/cost/latency are measured even when the pass fails.
+        if (usable || escResult.attempts > 0 || escResult.usage || escResult.legs?.length) {
+          const legs = escResult.legs && escResult.legs.length > 0
+            ? escResult.legs
+            : [{
+                model: escResult.model,
+                usage: escResult.usage,
+                seconds: escResult.seconds,
+                attempts: escResult.attempts,
+                startedAt: escResult.startedAt,
+                endedAt: escResult.endedAt,
+                pricing: escResult.pricing,
+              }];
+          for (const leg of legs) {
+            if (leg.attempts <= 0 && !leg.usage) continue;
+            escalationRecords.push({
+              review: review.id,
+              agent: `${mainDef.name}:escalated`,
+              provider: escalationCfg.to,
+              model: leg.model,
+              role: "escalated",
+              synthesis: escResult.synthesis !== undefined,
+              outcome: leg.error ? "error" : escResult.outcome,
+              seconds: leg.seconds,
+              attempts: leg.attempts,
+              usage: leg.usage,
+              pricing: leg.pricing ?? escalationProvider.pricing,
+              ...(leg.error ? { error: leg.error } : {}),
+            });
+          }
+        }
+      }
+    }
+    // Revalidate/suppress findings added or merged by an escalated pass, then
+    // apply noise controls.
+    fs = validateFindingFiles(fs, scopedFiles).visible;
+    if (suppressPatterns.length > 0) fs = applySuppression(fs, suppressPatterns).visible;
+    fs = applyNoiseControls(fs, noise).visible;
     // Same bounded verification as production (auto = deep effort only).
     const verifyMode = config.defaults.verify ?? "auto";
     const maxVerify = config.defaults.max_verify_findings ?? 5;
@@ -267,35 +374,103 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
           })
         );
         const prompt = buildVerifierPrompt(evidence);
+        const verifierOpts = {
+          agentName: `${review.id}:verifier`,
+          system: prompt.system,
+          user: prompt.user,
+          keys,
+          sessionId,
+          deadlineAt,
+          runBudget,
+          runCostBudget,
+          maxOutputTokens: Math.min(maxOutputTokens, 1200),
+        };
+        const verifierAgentBudget = createTokenBudget(maxTokensPerAgent);
+        const recordVerifier = (
+          r: Awaited<ReturnType<typeof runTextAgentWithFallback>>,
+          providerName: string,
+          provider: ProviderConfig,
+          escalated = false
+        ) => {
+          if (r.attempts > 0 || r.usage) {
+            agents.push({
+              review: review.id,
+              agent: `${review.id}:verifier${escalated ? ":escalated" : ""}`,
+              provider: providerName,
+              model: r.model,
+              role: escalated ? "escalated" : "verifier",
+              synthesis: false,
+              outcome: r.outcome,
+              seconds: r.seconds,
+              attempts: r.attempts,
+              usage: r.usage,
+              pricing: r.legs?.[r.legs.length - 1]?.pricing ?? provider.pricing,
+            });
+          }
+        };
+        const recordFailedVerifier = (
+          e: unknown,
+          providerName: string,
+          provider: ProviderConfig,
+          escalated = false
+        ) => {
+          const failed = e instanceof AgentFailedError ? e : null;
+          if (!failed || (failed.attempts <= 0 && !failed.usageTotal)) return;
+          agents.push({
+            review: review.id,
+            agent: `${review.id}:verifier${escalated ? ":escalated" : ""}`,
+            provider: providerName,
+            model: provider.model,
+            role: escalated ? "escalated" : "verifier",
+            synthesis: false,
+            outcome: "error",
+            seconds: failed.seconds,
+            attempts: failed.attempts,
+            usage: failed.usageTotal ?? null,
+            pricing: provider.pricing,
+            error: (e as Error).message,
+          });
+        };
+        const applyVerifier = (text: string): boolean => {
+          const verdicts = parseVerifierVerdicts(text);
+          if (verdicts.length === 0) return false;
+          fs = applyVerifierVerdicts(fs, targets, verdicts).findings;
+          return true;
+        };
+        let verificationFailed = false;
         try {
           const provider = providerFor(review.main);
           const r = await runTextAgentWithFallback({
-            agentName: `${review.id}:verifier`,
+            ...verifierOpts,
             providerName: review.main.provider,
             provider,
-            system: prompt.system,
-            user: prompt.user,
-            keys,
-            sessionId,
-            deadlineAt,
-            runBudget,
-            agentBudget: createTokenBudget(maxTokensPerAgent),
-            runCostBudget,
-            maxOutputTokens: Math.min(maxOutputTokens, 1200),
+            agentBudget: verifierAgentBudget,
           });
-          if (r.attempts > 0 || r.usage) {
-            agents.push({
-              review: review.id, agent: `${review.id}:verifier`, provider: review.main.provider,
-              model: r.model, role: "verifier", synthesis: false, outcome: r.outcome,
-              seconds: r.seconds, attempts: r.attempts, usage: r.usage, pricing: provider.pricing,
-            });
-          }
+          recordVerifier(r, review.main.provider, provider);
           if (r.outcome === "ok" && r.text.trim()) {
-            const applied = applyVerifierVerdicts(fs, targets, parseVerifierVerdicts(r.text));
-            fs = applied.findings;
+            if (!applyVerifier(r.text)) verificationFailed = true;
+          } else {
+            verificationFailed = true;
           }
-        } catch {
+        } catch (e) {
           // Fail-safe: keep every finding when verification fails.
+          verificationFailed = true;
+          recordFailedVerifier(e, review.main.provider, providerFor(review.main));
+        }
+        if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
+          try {
+            const r2 = await runTextAgentWithFallback({
+              ...verifierOpts,
+              providerName: escalationCfg.to,
+              provider: escalationProvider,
+              agentBudget: verifierAgentBudget,
+            });
+            recordVerifier(r2, escalationCfg.to, escalationProvider, true);
+            if (r2.outcome === "ok" && r2.text.trim()) applyVerifier(r2.text);
+          } catch (e) {
+            // Keep first-pass findings; escalation is fail-safe.
+            recordFailedVerifier(e, escalationCfg.to, escalationProvider, true);
+          }
         }
       }
     }
@@ -308,10 +483,11 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         role: i === 0 ? "main" as const : "subagent" as const,
         synthesis: synthesize && i === 0 && results[0]?.synthesis !== undefined,
         outcome: r.outcome, seconds: r.seconds, attempts: r.attempts, usage: r.usage,
-        pricing: providerFor(a).pricing,
+        pricing: r.pricing ?? providerFor(a).pricing,
         ...(r.error ? { error: r.error } : {}),
       };
     }));
+    agents.push(...escalationRecords);
   }
   const ok = agents.filter((a) => a.outcome === "ok" || a.outcome === "no-findings").length;
   const usage = agents.reduce<Usage>((sum, a) => addUsage(sum, a.usage), null);
@@ -334,7 +510,11 @@ function score(
     if (!r) continue;
     // A case where an agent failed was not fully reviewed: its misses say
     // nothing about the reviewer, so it is named instead of hidden in recall.
-    const failed = r.agents.filter((a) => a.outcome !== "ok" && a.outcome !== "no-findings");
+    // Optional escalation failures are accounted in cost/usage but do not
+    // invalidate the completed first pass.
+    const failed = r.agents.filter(
+      (a) => a.role !== "escalated" && a.outcome !== "ok" && a.outcome !== "no-findings"
+    );
     if (failed.length) incomplete.push(`${c.id} (${failed.map((a) => `${a.agent}: ${a.outcome}`).join(", ")})`);
     const sc = scoreCase(c, r.findings, opts);
     const usages = r.agents.map((a) => (a as AgentRecord).usage ?? null);

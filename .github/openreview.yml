@@ -38,6 +38,12 @@ defaults:
   analyzers: true # built-in secret/pattern scan; findings merge into the review without a model call
   verify: auto # bounded read-only verification: auto = deep effort only | always | off
   max_verify_findings: 5 # medium/high model findings checked per review (0 disables)
+  # R6 opt-in escalation router: cheap first pass, stronger model second pass
+  # when deterministic triggers fire, within the same budgets.
+  # escalation:
+  #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
+  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired; verification-failed retries the verifier
+  #   min_confidence: 0.7 # escalate when any model finding is below this confidence
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4
@@ -160,6 +166,9 @@ reviews:
     # min_confidence: 0.6
     # max_findings: 10
     # effort: auto # per-review override: auto | frugal | standard | deep
+    # escalation: # per-review override (replaces defaults.escalation object)
+    #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
+    #   triggers: [high-risk, low-confidence]
     # suppress: ["decided-pattern"] # rebutted items that must not resurrect (regex, file + comment)
     # Incremental re-review (issue #18): on synchronize, review head-vs-last-reviewed-SHA
     # and carry prior findings for fix validation instead of re-reviewing base..head.

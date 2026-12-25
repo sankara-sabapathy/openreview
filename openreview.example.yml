@@ -25,6 +25,12 @@ defaults:
   analyzers: true # built-in deterministic secret/pattern scan merged into the review
   verify: auto # bounded read-only verification: auto = deep effort only | always | off
   max_verify_findings: 5 # medium/high model findings checked per review (0 disables)
+  # Opt-in model escalation router (R6): cheap first pass, stronger provider
+  # second pass when deterministic triggers fire, within the same budgets.
+  # escalation:
+  #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
+  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired; verification-failed retries the verifier
+  #   min_confidence: 0.7 # escalate when any model finding is below this confidence
   max_concurrency: 4 # agents in flight per review (1-32)
   max_parallel_reviews: 2 # independent reviews in flight concurrently (1-8)
   latency_target_s: 300 # soft wall-clock target; exceeding logs + notes (hard cap is max_runtime_s)
@@ -122,6 +128,9 @@ reviews:
     if_paths: ["**"]
     strategy: majority
     # effort: auto # per-review override: auto | frugal | standard | deep
+    # escalation: # per-review override (replaces defaults.escalation object)
+    #   to: codex
+    #   triggers: [high-risk, low-confidence]
     profile: balanced # quiet | balanced | assertive (noise preset; explicit knobs below win)
     # min_confidence: 0.6
     # max_findings: 10

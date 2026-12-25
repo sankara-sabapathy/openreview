@@ -27,6 +27,10 @@ defaults:
   analyzers: true               # built-in deterministic secret/pattern scan
   verify: auto                  # bounded read-only verification: auto (deep only) | always | off
   max_verify_findings: 5        # medium/high model findings checked per review (0 disables)
+  # escalation:                 # opt-in model escalation router (cheap first pass -> stronger on triggers)
+  #   to: go                    # stronger provider ref (plain or dotted, e.g. go.pro)
+  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired
+  #   min_confidence: 0.7       # low-confidence threshold for model findings
   max_concurrency: 4            # agents in flight per review (default 4)
   max_parallel_reviews: 2       # independent reviews in flight concurrently (1-8, default 2)
   latency_target_s: 300         # soft latency target (default 300s); warn + sticky note when exceeded
@@ -60,6 +64,7 @@ reviews:
     if_paths: ["**"] # which files this review SEES (the diff is scoped to these, too)
     main_mode: synthesize # default: main runs after the subagents and merges their findings; `parallel` = main is one more reviewer
     # effort: auto # per-review override: auto | frugal | standard | deep
+    # escalation: { to: go, triggers: [high-risk, low-confidence] } # per-review override (replaces defaults object)
     # incremental: false # default: on synchronize, review head-vs-last-reviewed-SHA and
     # carry prior findings for fix validation (see multi-review); /review always runs full
     # suggest_fixes: false # default true: agents attach full replacement lines, rendered
@@ -397,6 +402,50 @@ providers:
 
 On a 429 or 503 that sends `Retry-After`, the retry waits that long (capped at
 60s, and never past the run budget) instead of the fixed 2s steps.
+
+## Model escalation router
+
+Opt in when the configured agents are the cheap first pass and some reviews
+deserve a stronger model. After the first pass, deterministic triggers decide
+whether to run one additional main reviewer/synthesizer call on a stronger
+provider:
+
+```yaml
+defaults:
+  escalation:
+    to: opencode.pro          # any provider ref; dotted models overrides work
+    triggers: [high-risk, low-confidence, verification-failed]
+    min_confidence: 0.7
+```
+
+Per-review `escalation` replaces the defaults object.
+
+| Trigger | Fires when |
+|---|---|
+| `high-risk` | risk triage marks the diff high-risk (sensitive paths, large diff) |
+| `low-confidence` | any model finding has confidence below `min_confidence` |
+| `analyzer-findings` | the deterministic analyzers found something in this review |
+| `verification-failed` | the first verifier call failed or returned no usable verdict; retries **only** the bounded verifier with the stronger provider (not a second main pass) |
+
+How it runs:
+
+- On `high-risk`, `low-confidence`, or `analyzer-findings`, the main
+  reviewer/synthesizer gets one escalation pass. If the first pass already has
+  model findings, the escalated provider reviews them as a synthesizer
+  (keeps/merges/drops, may add missed issues). With no findings it runs as a
+  plain reviewer. Its findings are re-ground-checked against the review scope
+  and re-passed through suppression.
+- On `verification-failed`, the same bounded verifier evidence is retried with
+  the escalation provider instead of skipping verification.
+- **Budget-aware:** escalation uses the same `max_runtime_s`, token ledgers, and
+  `max_cost_usd` as every other call. The main agent's escalation pass shares
+  `max_tokens_per_agent` with its first pass, and a verifier retry shares it
+  with the first verifier attempt, so an exhausted per-agent budget skips
+  escalation rather than doubling the allowance. If it is skipped or fails, the
+  first-pass findings are kept (never erased) and the sticky notes the outcome.
+- **Measured:** the benchmark runner honors the same config, recording
+  escalation calls separately for tokens/cost/latency, so standard vs escalated
+  paths can be compared with `--compare`.
 
 ## Noise controls (profiles)
 
