@@ -270,6 +270,7 @@ function readExplicitRange(
   const lines = linesOf(root, file);
   if (lines === null) return null;
   const from = Math.max(0, start - 1);
+  if (from >= lines.length) return null;
   const to = Math.min(lines.length, Math.max(start, end));
   const text = clip(numbered(lines, from, to), maxChars);
   return { text, truncated: text.endsWith("[truncated]") };
@@ -332,7 +333,7 @@ export function executeEvidenceTool(raw: unknown, ctx: EvidenceContext): Evidenc
       const start = req.start ?? 1;
       const end = Math.min(req.end ?? start + 59, start + 119);
       const range = readExplicitRange(ctx.root, req.path, start, end, maxChars);
-      if (!range) return errResult(req.tool, "file not found or outside repository");
+      if (!range) return errResult(req.tool, "file/range not found or outside repository");
       return okResult(req.tool, [{ file: req.path, line: start, text: range.text }], range.truncated);
     }
     const range = readFileRange(ctx.root, req.path, req.line, {
@@ -395,7 +396,9 @@ export function executeEvidenceTool(raw: unknown, ctx: EvidenceContext): Evidenc
       const names = extractDefinedNames(content, 200);
       if (!names.includes(req.name)) continue;
       const lines = content.split(/\r?\n/);
-      const line = lines.findIndex((l) => word.test(l));
+      const defLine = /(?:^|\s)(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const|let|var|def)\b/;
+      let line = lines.findIndex((l) => !l.trimStart().startsWith("//") && defLine.test(l) && word.test(l));
+      if (line < 0) line = lines.findIndex((l) => word.test(l));
       if (line < 0) continue;
       const from = Math.max(0, line - 2);
       const to = Math.min(lines.length, line + 3);
@@ -530,6 +533,8 @@ export class EvidenceToolSession {
       repoFiles: this.repoFiles,
       caps: { ...this.caps, maxEvidenceChars: perCall },
     });
+    // Count every schema-valid attempt (including missing files/bad ranges) so
+    // a looping model cannot burn unbounded steps on failing tool calls.
     this.calls++;
     let rendered = renderEvidenceText(result);
     if (this.chars + rendered.length > this.maxEvidenceChars) {

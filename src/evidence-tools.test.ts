@@ -85,6 +85,8 @@ describe("typed read-only evidence tools", () => {
 
     const badRange = executeEvidenceTool({ tool: "read_file_range", path: "src/a.ts", start: 4, end: 2 }, ctx());
     assert.equal(badRange.ok, false);
+    const pastEof = executeEvidenceTool({ tool: "read_file_range", path: "src/a.ts", start: 999, end: 1000 }, ctx());
+    assert.equal(pastEof.ok, false);
 
     assert.equal(executeEvidenceTool({ tool: "read_file_range", path: "../" + path.basename(outside) + "/secret.ts" }, ctx()).ok, false);
     assert.equal(executeEvidenceTool({ tool: "read_file_range", path: "src/leak.ts" }, ctx()).ok, false);
