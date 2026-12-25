@@ -81,6 +81,39 @@ describe("collectFeedbackSignals (issue #23)", () => {
     assert.equal(out.comments.length, 2);
   });
 
+  it("captures inline review-comment reactions as per-finding signals and reply count", async () => {
+    const mockWithInline = {
+      paginate: async () => [
+        { id: 1, user: { type: "Bot" }, body: "<!-- openreview:sticky -->\nsummary", html_url: "u1" },
+        { id: 9, user: { type: "User" }, body: "this one is a false positive", html_url: "u9" },
+      ],
+      rest: {
+        issues: { listComments: () => {} },
+        reactions: { listForIssueComment: async () => ({ data: [{ content: "+1" }] }) },
+        pulls: {
+          listReviewComments: async () => ({
+            data: [
+              {
+                id: 5, user: { type: "Bot" }, body: "[P2] false positive finding", path: "src/a.ts",
+                line: 12, html_url: "u5", reactions: { total_count: 2, "-1": 2, "+1": 0 },
+              },
+              { id: 6, user: { type: "User" }, body: "ignore me", reactions: { total_count: 9, "+1": 9 } },
+            ],
+          }),
+        },
+      },
+    } as any;
+    const out = await collectFeedbackSignals(mockWithInline, "o", "r", 7);
+    assert.equal(out.totals["-1"], 2);
+    assert.equal(out.replies, 1);
+    const inline = out.comments.find((c) => c.kind === "inline");
+    assert.ok(inline);
+    assert.equal(inline.file, "src/a.ts");
+    assert.equal(inline.line, 12);
+    assert.deepEqual(inline.counts, { "-1": 2 });
+    assert.equal(out.comments.find((c) => c.kind === "sticky")?.counts["+1"], 1);
+  });
+
   it("never throws; API failure yields empty signal", async () => {
     const broken = {
       paginate: async () => {

@@ -48,6 +48,9 @@ outputs:
   review_status:
     description: "Run status: ok (all reviews ran) | partial (some produced no usable result) | error (nothing was reviewed — verdict is NOT a pass)"
     value: ${{ steps.review.outputs.review_status }}
+  feedback:
+    description: "Compact JSON feedback rollup: reactions, positive/negative counts, acceptanceRate, replies, inline count, suggestedSuppress"
+    value: ${{ steps.review.outputs.feedback }}
 runs:
   using: "node24"
   main: "dist/index.js"

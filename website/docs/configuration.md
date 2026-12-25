@@ -217,6 +217,29 @@ Safety model:
 Set `verify: off` to disable, `verify: always` to verify non-deep reviews too,
 or `max_verify_findings: 0` to disable by cap.
 
+## Feedback rollup and repo memory
+
+After publishing, OpenReview collects reactions on its own issue comments and
+inline review comments (GitHub's embedded reaction counts) plus human reply
+counts. It logs a rollup, sets a `feedback` action output (compact JSON:
+reactions, positive/negative, acceptanceRate, replies, inline count, suggested
+suppressions) and appends a human-readable table to the Actions **step
+summary**. Inline comments with net negative reactions produce advisory
+suppression regex suggestions in that summary; nothing is applied automatically.
+
+Optional reviewed memory lives in `defaults.memory_file` (default
+`.github/openreview-memory.yml`, `""` disables):
+
+```yaml
+# .github/openreview-memory.yml — reviewed, not auto-written by the bot
+suppress:
+  - "^desktop/src/foo\\.ts .*known intentional fallback"
+```
+
+Only the `suppress` list is read (validated regexes merged after review/defaults
+suppression); invalid patterns are ignored with a warning. No free-text memory
+is injected into prompts, so a PR cannot add instructions through this file.
+
 ## Cost tracking and USD budgets
 
 Pricing is optional and configured per provider/model as USD per 1M tokens

@@ -35,6 +35,7 @@ import {
   scanPromptInjection, groupByAgent, agentBallots, escalateConsensus,
 } from "./reviewer.js";
 import { parseAskComment, buildAskPrompt, collectFeedbackSignals, isAskAllowed, resolveAskProvider } from "./ask.js";
+import { summarizeFeedback, renderFeedbackSummary, loadMemorySuppressions } from "./feedback.js";
 import { renderStickyBody, upsertStickyComment, appendStickySection, renderAppendSection, createInlineReview, findStickyComment, parseStickyState, sanitizeErrorDetail, type RunStatus, type StickyFindingState } from "./github.js";
 import { initLogger, logInfo, logWarning, logDebug } from "./logger.js";
 import { buildContextBlock, buildRepoIndex, resolveContextMode } from "./context.js";
@@ -659,6 +660,32 @@ export async function runPooled<T>(thunks: (() => Promise<T>)[], limit: number):
   return out;
 }
 
+/** Roll up this run's reaction/reply signals, emit a compact `feedback` output
+ * and append a human-readable rollup to the Actions step summary (R4). */
+async function publishFeedbackSummary(signals: Awaited<ReturnType<typeof collectFeedbackSignals>>): Promise<void> {
+  const summary = summarizeFeedback(signals.comments, signals.replies ?? 0);
+  const compact = {
+    reactions: summary.reactions,
+    positive: summary.positive,
+    negative: summary.negative,
+    acceptanceRate: summary.acceptanceRate,
+    replies: summary.replies,
+    inline: summary.inline.length,
+    suggestedSuppress: summary.suggestedSuppress,
+  };
+  logInfo(
+    `Feedback rollup: ${summary.reactions} reaction(s) (${summary.positive} positive, ${summary.negative} negative), ` +
+      `acceptance ${summary.acceptanceRate === null ? "n/a" : (summary.acceptanceRate * 100).toFixed(1) + "%"}, ` +
+      `replies ${summary.replies}, inline signals ${summary.inline.length}`
+  );
+  core.setOutput("feedback", JSON.stringify(compact));
+  try {
+    await core.summary.addRaw(renderFeedbackSummary(summary) + "\n\n").write();
+  } catch {
+    // Step summary is best-effort; never fail a review over it.
+  }
+}
+
 type AskFlowOpts = {
   octokit: ReturnType<typeof github.getOctokit>;
   owner: string;
@@ -760,6 +787,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
   logInfo(`Ask: answered question (${opts.question.slice(0, 80)}).`);
   const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
   logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
+  await publishFeedbackSummary(signals);
 }
 
 
@@ -868,6 +896,12 @@ export async function run(): Promise<void> {
     const maxCostUsd = config.defaults.max_cost_usd ?? 0;
     const runBudget = createTokenBudget(maxTokensPerRun);
     const runCostBudget = createCostBudget(maxCostUsd);
+    const memory = loadMemorySuppressions(config.defaults.memory_file ?? ".github/openreview-memory.yml");
+    const memorySuppress = memory.suppress;
+    if (memory.found) {
+      if (memory.invalid.length > 0) logWarning(`Memory file: ignored ${memory.invalid.length} invalid suppression pattern(s).`);
+      if (memorySuppress.length > 0) logInfo(`Memory file: loaded ${memorySuppress.length} reviewed suppression pattern(s).`);
+    }
     const deadlineAt = Date.now() + maxRuntimeS * 1000;
     logInfo(
       `Run budget: ${maxRuntimeS}s total (soft target ${latencyTargetS}s), ${maxConcurrency} agent(s) in flight per review, ` +
@@ -1582,7 +1616,7 @@ export async function run(): Promise<void> {
       }
       // Decided items: rebutted patterns suppressed before verdict math —
       // they neither show nor vote. Per-review wins over defaults.suppress.
-      const suppress = review.suppress ?? config.defaults.suppress ?? [];
+      const suppress = [...(review.suppress ?? config.defaults.suppress ?? []), ...memorySuppress];
       if (suppress.length > 0) {
         const preSuppress = findings.length;
         findings = applySuppression(findings, suppress).visible;
@@ -2162,6 +2196,7 @@ export async function run(): Promise<void> {
       // failure here must never fail the run.
       const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
       logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
+  await publishFeedbackSummary(signals);
     }
     const stickySeconds = (Date.now() - stickyStartedAt) / 1000;
     logInfo(

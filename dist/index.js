@@ -45142,6 +45142,9 @@ const OpenReviewConfig = objectType({
         // USD budget for the whole run (0 disables). Requires provider pricing
         // to enforce; unpriced calls still run and report cost as unknown.
         max_cost_usd: numberType().nonnegative().default(0),
+        // Optional repo memory file with reviewed suppression regexes (R4).
+        // Empty string disables. Only `suppress` entries are read.
+        memory_file: stringType().default(".github/openreview-memory.yml"),
         max_context_chars: numberType().int().nonnegative().default(20000),
         context_mode: enumType(["auto", "full", "off"]).optional(),
         // Legacy alias; when unset, context_mode defaults to auto.
@@ -47791,6 +47794,7 @@ async function collectFeedbackSignals(octokit, owner, repo, prNumber, botMarker 
             per_page: 100,
         });
         const botComments = all.filter((c) => c?.user?.type === "Bot" && typeof c?.body === "string" && c.body.includes(botMarker));
+        const replies = all.filter((c) => c?.user?.type !== "Bot" && typeof c?.body === "string" && c.body.trim() !== "").length;
         for (const c of botComments.slice(0, 20)) {
             const { data } = await octokit.rest.reactions.listForIssueComment({
                 owner,
@@ -47803,13 +47807,173 @@ async function collectFeedbackSignals(octokit, owner, repo, prNumber, botMarker 
                 counts[key] = (counts[key] ?? 0) + 1;
                 totals[key] = (totals[key] ?? 0) + 1;
             }
-            comments.push({ commentId: c.id, url: c.html_url ?? "", counts });
+            comments.push({
+                kind: c.body.includes("openreview:sticky") ? "sticky" : "answer",
+                commentId: c.id,
+                url: c.html_url ?? "",
+                excerpt: c.body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300),
+                counts,
+            });
         }
+        // Inline review-comment reactions (per-finding signal). GitHub embeds
+        // reaction counts on the comment object, so this is one bounded list call
+        // (first 100 inline comments; residual documented for huge PRs).
+        const pulls = octokit.rest.pulls;
+        if (pulls?.listReviewComments) {
+            try {
+                const res = await pulls.listReviewComments({ owner, repo, pull_number: prNumber, per_page: 100 });
+                for (const c of (res?.data ?? [])) {
+                    if (c?.user?.type !== "Bot" || typeof c?.body !== "string")
+                        continue;
+                    const counts = {};
+                    for (const [k, v] of Object.entries(c.reactions ?? {})) {
+                        if (k === "total_count" || typeof v !== "number" || v <= 0)
+                            continue;
+                        counts[k] = v;
+                        totals[k] = (totals[k] ?? 0) + v;
+                    }
+                    comments.push({
+                        kind: "inline",
+                        commentId: c.id,
+                        url: c.html_url ?? "",
+                        ...(typeof c.path === "string" ? { file: c.path } : {}),
+                        ...(typeof c.line === "number" ? { line: c.line } : typeof c.original_line === "number" ? { line: c.original_line } : {}),
+                        excerpt: c.body.replace(/\s+/g, " ").trim().slice(0, 300),
+                        counts,
+                    });
+                }
+            }
+            catch {
+                // Inline reactions are best-effort too.
+            }
+        }
+        return { comments, totals, replies };
     }
     catch {
         // Signal is best-effort; an API failure is not a review failure.
+        return { comments: [], totals: {} };
     }
-    return { comments, totals };
+}
+
+;// CONCATENATED MODULE: ./dist-src/feedback.js
+/**
+ * Feedback rollup and repo memory helpers (R4). Pure summarisation plus a
+ * small, safe memory-file loader. Reactions are counted per bot comment;
+ * generated suppression suggestions are advisory (operators copy accepted
+ * patterns into .github/openreview-memory.yml).
+ */
+
+
+const POSITIVE = new Set(["+1", "heart", "hooray", "rocket"]);
+const NEGATIVE = new Set(["-1", "confused"]);
+function summarizeFeedback(items, replies = 0) {
+    const byReaction = {};
+    let positive = 0;
+    let negative = 0;
+    let reactions = 0;
+    const inline = [];
+    for (const item of items) {
+        let p = 0;
+        let n = 0;
+        for (const [key, count] of Object.entries(item.counts ?? {})) {
+            if (typeof count !== "number" || count <= 0)
+                continue;
+            byReaction[key] = (byReaction[key] ?? 0) + count;
+            reactions += count;
+            if (POSITIVE.has(key)) {
+                p += count;
+                positive += count;
+            }
+            else if (NEGATIVE.has(key)) {
+                n += count;
+                negative += count;
+            }
+        }
+        if (item.kind === "inline" && item.file) {
+            inline.push({
+                file: item.file,
+                ...(item.line !== undefined ? { line: item.line } : {}),
+                excerpt: (item.excerpt ?? "").replace(/\s+/g, " ").trim().slice(0, 140),
+                positive: p,
+                negative: n,
+            });
+        }
+    }
+    const denom = positive + negative;
+    const suggestedSuppress = [];
+    for (const it of inline) {
+        if (it.negative > it.positive && it.excerpt.length >= 12) {
+            const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const phrase = it.excerpt.slice(0, 50);
+            const pattern = `^${esc(it.file)} ${esc(phrase)}`;
+            if (!suggestedSuppress.includes(pattern))
+                suggestedSuppress.push(pattern);
+        }
+    }
+    return {
+        reactions,
+        positive,
+        negative,
+        byReaction,
+        acceptanceRate: denom > 0 ? positive / denom : null,
+        replies,
+        inline,
+        suggestedSuppress,
+    };
+}
+function renderFeedbackSummary(s) {
+    const pct = s.acceptanceRate === null ? "n/a" : `${(s.acceptanceRate * 100).toFixed(1)}%`;
+    const lines = [
+        "### OpenReview feedback",
+        "",
+        `Reactions: ${s.reactions} (${s.positive} positive, ${s.negative} negative) · acceptance ${pct} · replies ${s.replies}`,
+    ];
+    if (s.inline.length > 0) {
+        lines.push("", "| File | Line | Positive | Negative | Excerpt |", "|---|---:|---:|---:|---|");
+        for (const it of s.inline.slice(0, 20)) {
+            lines.push(`| \`${it.file}\` | ${it.line ?? "—"} | ${it.positive} | ${it.negative} | ${it.excerpt.replace(/\|/g, "\\|")} |`);
+        }
+    }
+    if (s.suggestedSuppress.length > 0) {
+        lines.push("", "Suggested suppressions for `.github/openreview-memory.yml` (review before accepting):", "", "```yaml", "suppress:", ...s.suggestedSuppress.map((p) => `  - ${JSON.stringify(p)}`), "```");
+    }
+    return lines.join("\n");
+}
+/** Parse and validate the optional repo memory file. Only `suppress` regexes
+ * are read: no free-text prompt instructions from a PR can enter the model. */
+function parseMemorySuppressions(text) {
+    const out = { suppress: [], invalid: [] };
+    let raw;
+    try {
+        raw = dist/* parse */.qg(text);
+    }
+    catch {
+        return { suppress: [], invalid: ["<invalid YAML>"] };
+    }
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.suppress))
+        return out;
+    for (const p of raw.suppress) {
+        if (typeof p !== "string" || !p.trim())
+            continue;
+        try {
+            new RegExp(p, "i");
+            out.suppress.push(p);
+        }
+        catch {
+            out.invalid.push(p);
+        }
+    }
+    return out;
+}
+function loadMemorySuppressions(file) {
+    if (!file || !(0,external_node_fs_namespaceObject.existsSync)(file))
+        return { suppress: [], invalid: [], found: false };
+    try {
+        return { ...parseMemorySuppressions((0,external_node_fs_namespaceObject.readFileSync)(file, "utf8")), found: true };
+    }
+    catch {
+        return { suppress: [], invalid: ["<unreadable>"], found: true };
+    }
 }
 
 ;// CONCATENATED MODULE: ./dist-src/github.js
@@ -49569,6 +49733,7 @@ function applyVerifierVerdicts(findings, targets, verdicts) {
 
 
 
+
 const CONFIG_CANDIDATES = [
     ".github/openreview.yml",
     ".github/openreview.yaml",
@@ -50043,6 +50208,30 @@ async function runPooled(thunks, limit) {
     await Promise.all(Array.from({ length: cap }, worker));
     return out;
 }
+/** Roll up this run's reaction/reply signals, emit a compact `feedback` output
+ * and append a human-readable rollup to the Actions step summary (R4). */
+async function publishFeedbackSummary(signals) {
+    const summary = summarizeFeedback(signals.comments, signals.replies ?? 0);
+    const compact = {
+        reactions: summary.reactions,
+        positive: summary.positive,
+        negative: summary.negative,
+        acceptanceRate: summary.acceptanceRate,
+        replies: summary.replies,
+        inline: summary.inline.length,
+        suggestedSuppress: summary.suggestedSuppress,
+    };
+    logInfo(`Feedback rollup: ${summary.reactions} reaction(s) (${summary.positive} positive, ${summary.negative} negative), ` +
+        `acceptance ${summary.acceptanceRate === null ? "n/a" : (summary.acceptanceRate * 100).toFixed(1) + "%"}, ` +
+        `replies ${summary.replies}, inline signals ${summary.inline.length}`);
+    core.setOutput("feedback", JSON.stringify(compact));
+    try {
+        await core.summary.addRaw(renderFeedbackSummary(summary) + "\n\n").write();
+    }
+    catch {
+        // Step summary is best-effort; never fail a review over it.
+    }
+}
 /**
  * In-thread Q&A (issue #23): answer `/ask` from the PR diff plus the
  * recorded prior findings, then log the sticky's reaction signal (the
@@ -50132,6 +50321,7 @@ async function runAskFlow(opts) {
     logInfo(`Ask: answered question (${opts.question.slice(0, 80)}).`);
     const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
     logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
+    await publishFeedbackSummary(signals);
 }
 async function run() {
     try {
@@ -50226,6 +50416,14 @@ async function run() {
         const maxCostUsd = config.defaults.max_cost_usd ?? 0;
         const runBudget = createTokenBudget(maxTokensPerRun);
         const runCostBudget = createCostBudget(maxCostUsd);
+        const memory = loadMemorySuppressions(config.defaults.memory_file ?? ".github/openreview-memory.yml");
+        const memorySuppress = memory.suppress;
+        if (memory.found) {
+            if (memory.invalid.length > 0)
+                logWarning(`Memory file: ignored ${memory.invalid.length} invalid suppression pattern(s).`);
+            if (memorySuppress.length > 0)
+                logInfo(`Memory file: loaded ${memorySuppress.length} reviewed suppression pattern(s).`);
+        }
         const deadlineAt = Date.now() + maxRuntimeS * 1000;
         logInfo(`Run budget: ${maxRuntimeS}s total (soft target ${latencyTargetS}s), ${maxConcurrency} agent(s) in flight per review, ` +
             `${maxParallelReviews} review(s) in parallel; ` +
@@ -50848,7 +51046,7 @@ async function run() {
             }
             // Decided items: rebutted patterns suppressed before verdict math —
             // they neither show nor vote. Per-review wins over defaults.suppress.
-            const suppress = review.suppress ?? config.defaults.suppress ?? [];
+            const suppress = [...(review.suppress ?? config.defaults.suppress ?? []), ...memorySuppress];
             if (suppress.length > 0) {
                 const preSuppress = findings.length;
                 findings = applySuppression(findings, suppress).visible;
@@ -51372,6 +51570,7 @@ async function run() {
             // failure here must never fail the run.
             const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
             logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
+            await publishFeedbackSummary(signals);
         }
         const stickySeconds = (Date.now() - stickyStartedAt) / 1000;
         logInfo(`Timing: publish inline ${inlineSeconds.toFixed(2)}s, sticky+feedback ${stickySeconds.toFixed(2)}s, ` +
