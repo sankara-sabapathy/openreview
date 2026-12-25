@@ -49967,11 +49967,12 @@ function executeEvidenceTool(raw, ctx) {
                 truncated = true;
                 break;
             }
-            const lines = linesOf(ctx.root, f);
-            if (lines === null)
+            const content = safeRead(ctx.root, f);
+            if (content === null)
                 continue;
+            const lines = content.split(/\r?\n/);
             scannedFiles++;
-            scannedBytes += lines.join("\n").length;
+            scannedBytes += Buffer.byteLength(content, "utf8");
             for (let i = 0; i < lines.length; i++) {
                 if (!lines[i].includes(req.pattern))
                     continue;
@@ -50033,11 +50034,12 @@ function executeEvidenceTool(raw, ctx) {
                 truncated = true;
                 break;
             }
-            const lines = linesOf(ctx.root, f);
-            if (lines === null)
+            const content = safeRead(ctx.root, f);
+            if (content === null)
                 continue;
+            const lines = content.split(/\r?\n/);
             scannedFiles++;
-            scannedBytes += lines.join("\n").length;
+            scannedBytes += Buffer.byteLength(content, "utf8");
             for (let i = 0; i < lines.length; i++) {
                 const trimmed = lines[i].trimStart();
                 if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("#"))
@@ -50119,8 +50121,13 @@ class EvidenceToolSession {
         if (remaining <= 200) {
             return errResult("invalid", "evidence character budget exhausted");
         }
+        const parsed = EvidenceToolRequestSchema.safeParse(raw);
+        if (!parsed.success) {
+            // Invalid model actions do not consume the bounded valid-call budget.
+            return errResult("invalid", "invalid or disallowed evidence tool request");
+        }
         const perCall = clampInt(this.caps.maxEvidenceChars, 8000, 200, Math.max(200, remaining - 128));
-        const result = executeEvidenceTool(raw, {
+        const result = executeEvidenceTool(parsed.data, {
             root: this.root,
             repoFiles: this.repoFiles,
             caps: { ...this.caps, maxEvidenceChars: perCall },
@@ -50141,25 +50148,40 @@ class EvidenceToolSession {
 function limitResultToBudget(result, budget) {
     if (budget <= 0)
         return errResult(result.tool, "evidence character budget exhausted");
+    const base = { ...result, items: [], truncated: true };
+    if (renderEvidenceText(base).length > budget) {
+        return errResult(result.tool, "evidence character budget exhausted");
+    }
     const items = result.items.map((i) => ({ ...i }));
-    let truncated = result.truncated;
-    let size = renderEvidenceText({ ...result, items, truncated: true }).length;
-    while (items.length > 0 && size > budget) {
+    const render = () => renderEvidenceText({ ...result, items, truncated: true }).length;
+    while (items.length > 0 && render() > budget) {
         const last = items[items.length - 1];
-        const overhead = size - budget;
-        if (last.text.length > overhead + 24) {
-            last.text = last.text.slice(0, last.text.length - overhead - 24) + "…";
-            truncated = true;
-            break;
+        const original = last.text;
+        let lo = 0;
+        let hi = original.length;
+        let best = -1;
+        while (lo <= hi) {
+            const mid = Math.floor((lo + hi) / 2);
+            last.text = original.slice(0, mid) + (mid < original.length ? "…" : "");
+            if (render() <= budget) {
+                best = mid;
+                lo = mid + 1;
+            }
+            else {
+                hi = mid - 1;
+            }
+        }
+        if (best >= 0) {
+            last.text = original.slice(0, best) + (best < original.length ? "…" : "");
+            return { ...result, items, truncated: true };
         }
         items.pop();
-        truncated = true;
-        size = renderEvidenceText({ ...result, items, truncated }).length;
     }
-    const limited = { ...result, items, truncated };
-    if (renderEvidenceText(limited).length > budget)
-        return errResult(result.tool, "evidence character budget exhausted");
-    return limited;
+    return {
+        ...result,
+        items,
+        truncated: true,
+    };
 }
 
 ;// CONCATENATED MODULE: ./dist-src/tools.js
