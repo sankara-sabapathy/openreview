@@ -3,6 +3,7 @@ const sidebars = {
   docs: {
     Docs: [
       "intro",
+      "architecture",
       "quickstart",
       {
         type: "category",

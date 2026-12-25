@@ -8,16 +8,48 @@ across runs, and supports a small reviewed memory file for suppressing decided
 pattern classes.
 
 ```mermaid
-flowchart LR
-  PR["Published PR comments"] --> Signals["Collect reactions + replies"]
-  Signals --> Run["Per-run rollup<br/>feedback output + step summary"]
-  Run --> Artifact["Store JSON artifact"]
-  Artifact --> CLI["feedback:rollup CLI"]
-  CLI --> Report["Weekly / cross-run report"]
-  Report -.->|human review| Memory[".github/openreview-memory.yml<br/>suppress regexes"]
-  Run -.->|net-negative inline finding| Suggest["Advisory suppression suggestion"]
-  Suggest -.->|human review| Memory
-  Memory --> Future["Future reviews apply suppression"]
+flowchart TD
+  subgraph CollectStep ["1 - Collect after publishing - best effort, never fails the run"]
+    STICKY["Reactions on sticky and /ask answers"]
+    INLINE["Reactions on inline review comments<br/>with file, line, and excerpt"]
+    REPLIES["Human reply counts on the PR"]
+    STICKY --> SIG
+    INLINE --> SIG
+    REPLIES --> SIG
+    SIG["Summarize per run<br/>positive, negative, acceptance rate"]
+  end
+
+  subgraph RunStep ["2 - Per-run outputs - read-only signal, verdict unchanged"]
+    OUT["feedback action output<br/>compact JSON rollup"]
+    SUM["Step summary table<br/>plus the run log"]
+    NEG{"Inline finding with<br/>net-negative reactions?"}
+    SUGG["Advisory suppression regex suggestion<br/>built from file and excerpt, nothing auto-applied"]
+    SIG --> OUT --> SUM
+    SIG --> NEG
+    NEG -->|"yes"| SUGG
+    NEG -->|"no"| NONE["Nothing suggested"]
+  end
+
+  subgraph CrossStep ["3 - Across runs - only if your workflow saves the JSON"]
+    SAVE["Workflow step writes feedback.json<br/>and uploads it as an artifact"]
+    CLI["feedback:rollup CLI<br/>valid records only, invalid files counted"]
+    REPORT["Cross-run report<br/>totals, acceptance, repeated patterns"]
+    SAVE --> CLI --> REPORT
+  end
+
+  subgraph HumanStep ["4 - Human gate - a person commits the pattern"]
+    REVIEW{"Maintainer reviews the<br/>suggested pattern?"}
+    MEM[("Reviewed memory file<br/>.github/openreview-memory.yml<br/>suppress regexes only, validated at load")]
+    FUT["Future runs merge memory<br/>suppressions after config patterns"]
+    NEXT["Next run: matching findings are<br/>suppressed before publishing"]
+    REVIEW -->|"approved and committed"| MEM --> FUT
+    REVIEW -->|"rejected"| DROP["Pattern is dropped<br/>no free text ever enters a prompt"]
+  end
+
+  OUT -. "when the workflow saves it" .-> SAVE
+  SUGG -. "human review" .-> REVIEW
+  REPORT -. "human review" .-> REVIEW
+  FUT --> NEXT
 ```
 
 ## Per-run feedback signal

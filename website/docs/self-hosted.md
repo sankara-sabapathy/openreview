@@ -39,6 +39,43 @@ runs-on: arc-openreview-x64
   (default 4); a 2-CPU runner is plenty. The billable cost driver is provider
   tokens, not compute.
 
+```mermaid
+flowchart TD
+  subgraph Outside ["Outside the trust boundary - untrusted input"]
+    FORK["Fork PR code and comments<br/>data to review, never code to execute"]
+    PUB["Pull request event<br/>or /review and /ask comments"]
+  end
+
+  subgraph Runner ["Your runner - the trust boundary"]
+    JOB["One job: checkout plus the bundled<br/>node24 action, dist/index.js"]
+    PREF["Prefer ephemeral one-job runners<br/>persistent runners can carry leftover<br/>workspace state between jobs"]
+    FORK -. "checked out as files only - analyzers<br/>and context read, they never run repo code" .-> JOB
+    JOB --> PREF
+  end
+
+  subgraph Egress ["Egress to allow - nothing else phones home"]
+    GHA["api.github.com<br/>diff, comments, checks"]
+    GHW["github.com<br/>checkout"]
+    PROV["Your providers base_urls<br/>plus BYOK secrets from the job env"]
+  end
+
+  subgraph Gates ["Gates that keep untrusted spend out"]
+    GATE{"Your workflow gate passes?<br/>same-repo PR, maintainer label,<br/>or pinned pull_request_target checkout<br/>forks get no secrets by default"}
+    SKIP["Job skipped, or agents skip<br/>with a no-key warning - zero spend"]
+    RUN["Review runs inside the job<br/>and spends only your configured budgets"]
+    GATE -->|"yes"| RUN
+    GATE -->|"no"| SKIP
+  end
+
+  PUB --> GATE
+  JOB --> GHA
+  JOB --> GHW
+  JOB --> PROV
+```
+
+The in-action association gate for `/review` and `/ask` stays as a second
+layer inside the job, on top of whatever workflow `if:` you configure.
+
 ## Secrets hygiene (read this before fork PRs)
 
 Secrets aren't exposed to fork PRs by default — that's GitHub protecting you. On

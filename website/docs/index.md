@@ -5,6 +5,7 @@ Everything about configuring and running OpenReview AI.
 ## Start here
 
 - [Intro](./intro) — what OpenReview is and isn't.
+- [Architecture](./architecture) — layered system map, review lifecycle, and design invariants.
 - [Quickstart](./quickstart) — first review in ~5 minutes.
 
 ## Guides

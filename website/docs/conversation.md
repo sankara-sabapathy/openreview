@@ -24,6 +24,46 @@ workflow), or files outside the diff except through the recorded findings.
 the run's `max_runtime_s` budget like any agent call. Manual `/review`
 always runs a full fresh review.
 
+```mermaid
+flowchart TD
+  subgraph AskGate ["1 - Authentication gate - before any spend"]
+    COM["Issue comment on a PR<br/>body starts with /ask plus a question"]
+    AUTH{"Author association allowed?<br/>OWNER, MEMBER, COLLABORATOR by default<br/>or the configured override list"}
+    DENY["Warn only<br/>nothing answered or posted"]
+    COM --> AUTH
+    AUTH -->|"no - BASE-repo secrets are live here"| DENY
+  end
+
+  subgraph AskGround ["2 - Grounding - diff plus recorded state"]
+    FETCH{"Fresh PR diff fetched?<br/>empty diff returns with no answer"}
+    PRIOR["Prior findings from the sticky state<br/>up to 20, one line each"]
+    RESOLVE{"First review main provider<br/>resolves, dotted refs included?"}
+    PROMPT["Prompt: truncated diff, prior findings,<br/>quoted lines last, then the question"]
+    FETCH -->|"non-empty"| PRIOR
+    FETCH -->|"empty"| DENY
+    PRIOR --> RESOLVE
+    RESOLVE -->|"yes"| PROMPT
+    RESOLVE -->|"no"| DENY2["Warn only - no answering provider"]
+  end
+
+  subgraph AskAnswer ["3 - Answer - budgeted like an agent call"]
+    CALL["Provider call under max_runtime_s deadline<br/>plus run, per-agent, and USD token budgets"]
+    OUTCOME{"Usable answer text?"}
+    POST["Reply in-thread<br/>openreview:answer marker, model named"]
+    FAILNOTE["In-thread could-not-answer note<br/>names no-key, spent budget, or empty reply"]
+    FEED["Collect feedback signals<br/>reactions on sticky, answers, and inlines"]
+    CALL --> OUTCOME
+    OUTCOME -->|"yes"| POST --> FEED
+    OUTCOME -->|"no, or the call failed"| FAILNOTE --> FEED
+  end
+
+  AUTH -->|"yes"| FETCH
+  PROMPT --> CALL
+```
+
+In dry-run mode the would-be answer is logged instead of posted; the feedback
+collection that follows a posted answer never changes any verdict.
+
 Adoption note: `/ask` needs the workflow trigger extended to fire on
 `/ask` comments (see the `contains(..., '/ask')` line in the reference
 workflow). `issue_comment` workflows always run from the default branch,
