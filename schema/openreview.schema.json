@@ -39,6 +39,7 @@
         "verify": { "enum": ["auto", "always", "off"], "default": "auto", "description": "Bounded read-only finding verification: auto = deep effort only, always = whenever findings exist (model findings only), off = never." },
         "max_verify_findings": { "type": "integer", "minimum": 0, "maximum": 20, "default": 5, "description": "Maximum medium/high model findings sent to the verifier call per review." },
         "escalation": { "$ref": "#/definitions/escalation", "description": "Opt-in escalation router: run the cheap first pass, then escalate to a stronger provider when deterministic triggers fire." },
+        "investigator": { "$ref": "#/definitions/investigator", "description": "Opt-in bounded evidence investigator: typed read-only evidence loop replacing single-call verification when triggers fire." },
         "context_mode": { "enum": ["auto", "full", "off"], "description": "How changed files are supplied as context: auto = enclosing-function/hunk excerpts (default), full = whole changed files, off = no context block." },
         "include_full_files": { "type": "boolean", "description": "Legacy alias for context_mode: true => full, false => auto when context_mode is not set." },
         "profile": { "enum": ["quiet", "balanced", "assertive"] },
@@ -113,6 +114,7 @@
           "main_mode": { "enum": ["synthesize", "parallel"], "default": "synthesize" },
           "effort": { "enum": ["auto", "frugal", "standard", "deep"], "description": "Per-review effort override (defaults.effort is auto)." },
           "escalation": { "$ref": "#/definitions/escalation", "description": "Per-review escalation override (wins over defaults.escalation)." },
+          "investigator": { "$ref": "#/definitions/investigator", "description": "Per-review investigator override (replaces defaults.investigator object)." },
           "main": { "$ref": "#/definitions/agent" },
           "subagents": { "type": "array", "items": { "$ref": "#/definitions/agent" } },
           "context_files": { "type": "array", "items": { "type": "string" } },
@@ -175,6 +177,25 @@
           "description": "Deterministic reasons to escalate; default high-risk, low-confidence, verification-failed. high-risk / low-confidence / analyzer-findings escalate the main reviewer/synthesizer; verification-failed retries only the verifier call."
         },
         "min_confidence": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7, "description": "Escalate when any model finding has confidence below this threshold." }
+      }
+    },
+    "investigator": {
+      "type": "object",
+      "description": "Opt-in bounded evidence investigator. Replaces single-call verification for selected findings with a read-only typed evidence loop; failures keep all findings.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable the investigator loop (default false)." },
+        "provider": { "type": "string", "minLength": 1, "description": "Optional provider ref for the investigator; defaults to the review's main provider." },
+        "triggers": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["high-risk", "low-confidence", "cross-file", "verification-failed"] },
+          "default": ["high-risk", "low-confidence", "cross-file"],
+          "description": "Deterministic triggers that select the investigator instead of single-call verification; verification-failed runs it after a failed verifier."
+        },
+        "min_confidence": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7, "description": "Trigger investigator when any target finding has confidence below this threshold." },
+        "max_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2, "description": "Maximum investigator model rounds (default 2)." },
+        "max_tool_calls": { "type": "integer", "minimum": 1, "maximum": 12, "default": 6, "description": "Maximum read-only tool calls across the investigator session (default 6)." },
+        "max_evidence_chars": { "type": "integer", "minimum": 200, "maximum": 50000, "default": 20000, "description": "Maximum rendered evidence characters across the investigator session." }
       }
     },
     "fallback_models": {

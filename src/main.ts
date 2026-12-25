@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import * as YAML from "yaml";
-import { parseConfig, formatZodError, type OpenReviewConfig, type PricingConfig, type ProviderConfig } from "./config.js";
+import { parseConfig, formatZodError, type OpenReviewConfig, type PricingConfig, type ProviderConfig, type InvestigatorTrigger } from "./config.js";
 import { ZodError } from "zod";
 import { templateContextFor, resolveExtends, mergeConfigs, parseConfigLoose } from "./templates.js";
 import {
@@ -46,8 +46,9 @@ import { planEffort, agentSignature, reviewSignature } from "./routing.js";
 import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./analyzers.js";
 import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
-import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
+import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts, type VerifyVerdict } from "./verify.js";
 import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
+import { decideInvestigator, detectCrossFileReferences, runInvestigator } from "./investigator.js";
 
 const CONFIG_CANDIDATES = [
   ".github/openreview.yml",
@@ -1926,14 +1927,13 @@ export async function run(): Promise<void> {
                 endedAt: failed.endedAt,
               });
             };
-            const applyVerifierResult = (
-              text: string,
+            const applyVerdicts = (
+              verdicts: VerifyVerdict[],
               label: string,
               droppedNotePrefix: string
             ): boolean => {
-              const verdicts = parseVerifierVerdicts(text);
               if (verdicts.length === 0) {
-                logWarning(`Review ${review.id}: ${label} returned no parseable verdicts; keeping all findings.`);
+                logWarning(`Review ${review.id}: ${label} returned no valid verdicts; keeping all findings.`);
                 return false;
               }
               const applied = applyVerifierVerdicts(findings, targets, verdicts);
@@ -1956,66 +1956,170 @@ export async function run(): Promise<void> {
               }
               return true;
             };
-            let verificationFailed = false;
-            try {
-              const r = await runTextAgentWithFallback({
-                ...verifierOpts,
-                providerName: review.main.provider,
-                provider: providerDef,
-                agentBudget: verifierAgentBudget,
-              });
-              recordVerifierSpend(r, providerDef);
-              if (r.outcome === "ok" && r.text.trim()) {
-                if (!applyVerifierResult(r.text, "verifier", `> 🔎 \`${review.id}\`: verifier`)) {
-                  verificationFailed = true;
-                }
-              } else {
-                verificationFailed = true;
-                logWarning(`Review ${review.id}: verifier returned no usable verdict; keeping all findings.`);
+            const applyVerifierResult = (
+              text: string,
+              label: string,
+              droppedNotePrefix: string
+            ): boolean => {
+              const verdicts = parseVerifierVerdicts(text);
+              if (verdicts.length === 0) {
+                logWarning(`Review ${review.id}: ${label} returned no parseable verdicts; keeping all findings.`);
+                return false;
               }
-            } catch (e) {
-              verificationFailed = true;
-              recordFailedVerifierSpend(e, providerDef, `${review.id}:verifier`);
-              logWarning(
-                `Review ${review.id}: verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
-              );
+              return applyVerdicts(verdicts, label, droppedNotePrefix);
+            };
+
+            const investigatorCfg = review.investigator ?? config.defaults.investigator;
+            const invProviderName = investigatorCfg?.provider ?? review.main.provider;
+            let invProviderDef: ProviderConfig | undefined;
+            if (investigatorCfg?.enabled) {
+              invProviderDef = config.providers[invProviderName];
+              if (!invProviderDef && invProviderName.includes(".")) {
+                try {
+                  invProviderDef = resolveDottedProvider(config.providers, invProviderName).config;
+                } catch {
+                  invProviderDef = undefined;
+                }
+              }
+              if (!invProviderDef) {
+                logWarning(`Review ${review.id}: investigator provider '${invProviderName}' not found; using single-call verifier.`);
+              }
             }
-            // R6 escalation on failed verification: retry the same bounded
-            // verifier evidence with the stronger provider, within budget.
-            if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
+            const runInvestigatorFlow = async (
+              triggers: InvestigatorTrigger[],
+              reasons: string[]
+            ): Promise<boolean> => {
+              if (!investigatorCfg || !invProviderDef) return false;
+              logInfo(`Review ${review.id}: investigator (${reasons.join("; ")})`);
+              const inv = await runInvestigator({
+                agentName: `${review.id}:investigator`,
+                providerName: invProviderName,
+                provider: invProviderDef,
+                targets,
+                evidence,
+                root: process.cwd(),
+                repoFiles,
+                config: investigatorCfg,
+                triggers,
+                reasons,
+                keys,
+                sessionId,
+                deadlineAt,
+                runBudget,
+                agentBudget: createTokenBudget(maxTokensPerAgent),
+                runCostBudget,
+                maxOutputTokens,
+              });
+              verificationSpends.push(...inv.spends);
+              if (inv.outcome === "ok") {
+                if (applyVerdicts(inv.verdicts, "investigator", `> 🕵️ \`${review.id}\`: investigator`)) {
+                  routingNotes.push(
+                    `> 🕵️ \`${review.id}\`: investigator (${reasons.join("; ")}) — ${inv.rounds} round(s), ${inv.toolCalls} tool call(s)`
+                  );
+                  return true;
+                }
+              }
               logWarning(
-                `Review ${review.id}: first verifier failed; retrying with escalation provider ${escalationCfg.to}`
+                `Review ${review.id}: investigator did not produce verdicts (${inv.outcome}${inv.error ? `: ${sanitizeErrorDetail(inv.error, 120)}` : ""}); falling back to verifier.`
               );
+              verificationNotes.push(
+                `> 🕵️ \`${review.id}\`: investigator did not complete (${inv.outcome}); falling back to verifier`
+              );
+              return false;
+            };
+
+            let investigatorHandled = false;
+            if (investigatorCfg?.enabled && invProviderDef) {
+              const crossFile = detectCrossFileReferences(
+                process.cwd(),
+                repoFiles,
+                targets.map((t) => t.finding.file)
+              );
+              const decision = decideInvestigator(investigatorCfg, {
+                risk: effortPlan.risk,
+                findings: targets.map((t) => t.finding),
+                crossFile,
+              });
+              if (decision.run) {
+                investigatorHandled = await runInvestigatorFlow(decision.triggers, decision.reasons);
+              }
+            }
+            if (!investigatorHandled) {
+              let verificationFailed = false;
               try {
-                const r2 = await runTextAgentWithFallback({
+                const r = await runTextAgentWithFallback({
                   ...verifierOpts,
-                  providerName: escalationCfg.to,
-                  provider: escalationProvider,
+                  providerName: review.main.provider,
+                  provider: providerDef,
                   agentBudget: verifierAgentBudget,
                 });
-                recordVerifierSpend(r2, escalationProvider, `${review.id}:verifier:escalated`);
-                if (
-                  r2.outcome === "ok" &&
-                  r2.text.trim() &&
-                  applyVerifierResult(
-                    r2.text,
-                    "escalated verifier",
-                    `> 🔎 \`${review.id}\`: escalated verifier`
-                  )
-                ) {
-                  routingNotes.push(
-                    `> 🚀 \`${review.id}\`: verifier escalated to \`${escalationCfg.to}\` after first verifier failed`
-                  );
-                } else if (r2.outcome !== "ok" || !r2.text.trim()) {
-                  logWarning(
-                    `Review ${review.id}: escalated verifier returned ${r2.outcome}; keeping all findings.`
-                  );
+                recordVerifierSpend(r, providerDef);
+                if (r.outcome === "ok" && r.text.trim()) {
+                  if (!applyVerifierResult(r.text, "verifier", `> 🔎 \`${review.id}\`: verifier`)) {
+                    verificationFailed = true;
+                  }
+                } else {
+                  verificationFailed = true;
+                  logWarning(`Review ${review.id}: verifier returned no usable verdict; keeping all findings.`);
                 }
               } catch (e) {
-                recordFailedVerifierSpend(e, escalationProvider, `${review.id}:verifier:escalated`);
+                verificationFailed = true;
+                recordFailedVerifierSpend(e, providerDef, `${review.id}:verifier`);
                 logWarning(
-                  `Review ${review.id}: escalated verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
+                  `Review ${review.id}: verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
                 );
+              }
+              if (
+                verificationFailed &&
+                investigatorCfg?.enabled &&
+                investigatorCfg.triggers.includes("verification-failed") &&
+                invProviderDef
+              ) {
+                investigatorHandled = await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
+              }
+              // R6 escalation on failed verification: retry the same bounded
+              // verifier evidence with the stronger provider, within budget.
+              if (
+                verificationFailed &&
+                !investigatorHandled &&
+                escalationCfg &&
+                shouldEscalateVerification(escalationCfg) &&
+                escalationProvider
+              ) {
+                logWarning(
+                  `Review ${review.id}: first verifier failed; retrying with escalation provider ${escalationCfg.to}`
+                );
+                try {
+                  const r2 = await runTextAgentWithFallback({
+                    ...verifierOpts,
+                    providerName: escalationCfg.to,
+                    provider: escalationProvider,
+                    agentBudget: verifierAgentBudget,
+                  });
+                  recordVerifierSpend(r2, escalationProvider, `${review.id}:verifier:escalated`);
+                  if (
+                    r2.outcome === "ok" &&
+                    r2.text.trim() &&
+                    applyVerifierResult(
+                      r2.text,
+                      "escalated verifier",
+                      `> 🔎 \`${review.id}\`: escalated verifier`
+                    )
+                  ) {
+                    routingNotes.push(
+                      `> 🚀 \`${review.id}\`: verifier escalated to \`${escalationCfg.to}\` after first verifier failed`
+                    );
+                  } else if (r2.outcome !== "ok" || !r2.text.trim()) {
+                    logWarning(
+                      `Review ${review.id}: escalated verifier returned ${r2.outcome}; keeping all findings.`
+                    );
+                  }
+                } catch (e) {
+                  recordFailedVerifierSpend(e, escalationProvider, `${review.id}:verifier:escalated`);
+                  logWarning(
+                    `Review ${review.id}: escalated verifier failed (${(e as Error).message.slice(0, 160)}); keeping all findings.`
+                  );
+                }
               }
             }
           }

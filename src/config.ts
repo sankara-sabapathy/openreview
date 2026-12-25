@@ -71,6 +71,33 @@ export const EscalationConfig = z.object({
 });
 export type EscalationConfig = z.infer<typeof EscalationConfig>;
 
+// Opt-in Bounded Evidence Investigator (Phase 2): replaces verification for
+// selected findings with a small read-only evidence loop. Off by default.
+export const InvestigatorTrigger = z.enum([
+  "high-risk",
+  "low-confidence",
+  "cross-file",
+  "verification-failed",
+]);
+export type InvestigatorTrigger = z.infer<typeof InvestigatorTrigger>;
+
+export const InvestigatorConfig = z.object({
+  enabled: z.boolean().default(false),
+  // Provider ref for the investigator loop; defaults to the review's main provider.
+  provider: z.string().min(1).optional(),
+  triggers: z.array(InvestigatorTrigger).min(1).default([
+    "high-risk",
+    "low-confidence",
+    "cross-file",
+  ]),
+  // Escalate verification when any target finding has confidence below this.
+  min_confidence: z.number().min(0).max(1).default(0.7),
+  max_rounds: z.number().int().min(1).max(3).default(2),
+  max_tool_calls: z.number().int().min(1).max(12).default(6),
+  max_evidence_chars: z.number().int().min(200).max(50_000).default(20_000),
+});
+export type InvestigatorConfig = z.infer<typeof InvestigatorConfig>;
+
 export const ProviderConfig = z.object({
   // Deprecated alias kept for back-compat; maps to protocol + default base_url.
   // Prefer the generic fields below: any provider works with base_url + key_from + model.
@@ -582,6 +609,8 @@ export const ReviewConfig = z.object({
   effort: z.enum(["auto", "frugal", "standard", "deep"]).optional(),
   // Per-review escalation override; wins over defaults.escalation.
   escalation: EscalationConfig.optional(),
+  // Per-review Investigator override; replaces defaults.investigator object.
+  investigator: InvestigatorConfig.optional(),
   // Noise controls (issue #21): profile preset + explicit overrides (win).
   profile: z.enum(["quiet", "balanced", "assertive"]).optional(),
   min_confidence: z.number().min(0).max(1).optional(),
@@ -649,6 +678,9 @@ export const OpenReviewConfig = z.object({
       // with findings, off = never. Max medium/high model findings verified.
       verify: z.enum(["auto", "always", "off"]).default("auto"),
       max_verify_findings: z.number().int().min(0).max(20).default(5),
+      // Opt-in bounded Investigator: typed read-only evidence loop replacing
+      // single-call verification when its triggers fire.
+      investigator: InvestigatorConfig.optional(),
       // R6 opt-in escalation router: cheap first pass, stronger model second
       // pass when deterministic triggers fire, within the same budgets.
       escalation: EscalationConfig.optional(),

@@ -210,6 +210,42 @@ logged and shown on the sticky.
 Set `verify: off` to disable, `verify: always` to verify non-deep reviews too,
 or `max_verify_findings: 0` to disable by cap.
 
+### Opt-in bounded Evidence Investigator
+
+`defaults.investigator` (or a per-review override) replaces single-call
+verification with a small read-only evidence loop for selected findings. It is
+**off by default** and uses the same verification eligibility and fail-safe
+rules.
+
+```yaml
+defaults:
+  investigator:
+    enabled: true
+    provider: opencode.flash # optional; defaults to the review's main provider
+    triggers: [high-risk, low-confidence, cross-file, verification-failed]
+    min_confidence: 0.7
+    max_rounds: 2
+    max_tool_calls: 6
+    max_evidence_chars: 20000
+```
+
+| Trigger | Fires when |
+|---|---|
+| `high-risk` | Risk triage marks the diff high-risk. |
+| `low-confidence` | Any targeted finding has confidence below `min_confidence`. |
+| `cross-file` | Targeted files define symbols referenced outside the changed files. |
+| `verification-failed` | The single-call verifier failed or returned no usable verdicts; runs the investigator instead of keeping silent. |
+
+The investigator gets the initial bounded evidence bundle plus an allowlisted
+read-only tool catalog: `read_file_range`, literal `grep`, `search_symbol`,
+`find_callers`, and `find_tests`. It may request a few tools per round, receives
+bounded results labeled as untrusted repository data, then returns `keep`/`drop`
+verdicts with reasons. Only explicit drops remove findings; invalid JSON,
+unknown ids, tool-budget exhaustion, deadlines, or provider failures keep all
+findings unchanged. The loop records one usage spend per model round in the
+Models/Agents footer and benchmark JSON, and appears as a routing note on the
+sticky.
+
 ## Related pages
 
 - [Defaults reference](./defaults)

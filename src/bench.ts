@@ -18,7 +18,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { type OpenReviewConfig, type PricingConfig, type ProviderConfig } from "./config.js";
+import { type OpenReviewConfig, type PricingConfig, type ProviderConfig, type InvestigatorTrigger } from "./config.js";
 import {
   resolveKeysFromEnv,
   runAgentWithFallback,
@@ -47,6 +47,7 @@ import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
 import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
+import { decideInvestigator, detectCrossFileReferences, runInvestigator } from "./investigator.js";
 import {
   parseCase, scoreCase, totals, renderReport, compareReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -58,7 +59,7 @@ type AgentRecord = {
   provider: string;
   model: string;
   /** "main" is the synthesizer in synthesize mode, or a peer in parallel mode. */
-  role: "main" | "subagent" | "verifier" | "escalated";
+  role: "main" | "subagent" | "verifier" | "escalated" | "investigator";
   synthesis: boolean;
   outcome: AgentOutcome;
   seconds: number;
@@ -431,45 +432,128 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             error: (e as Error).message,
           });
         };
-        const applyVerifier = (text: string): boolean => {
-          const verdicts = parseVerifierVerdicts(text);
+        const applyVerdicts = (verdicts: ReturnType<typeof parseVerifierVerdicts>): boolean => {
           if (verdicts.length === 0) return false;
           fs = applyVerifierVerdicts(fs, targets, verdicts).findings;
           return true;
         };
-        let verificationFailed = false;
-        try {
-          const provider = providerFor(review.main);
-          const r = await runTextAgentWithFallback({
-            ...verifierOpts,
-            providerName: review.main.provider,
-            provider,
-            agentBudget: verifierAgentBudget,
-          });
-          recordVerifier(r, review.main.provider, provider);
-          if (r.outcome === "ok" && r.text.trim()) {
-            if (!applyVerifier(r.text)) verificationFailed = true;
-          } else {
-            verificationFailed = true;
-          }
-        } catch (e) {
-          // Fail-safe: keep every finding when verification fails.
-          verificationFailed = true;
-          recordFailedVerifier(e, review.main.provider, providerFor(review.main));
+        const applyVerifier = (text: string): boolean => applyVerdicts(parseVerifierVerdicts(text));
+
+        const investigatorCfg = review.investigator ?? config.defaults.investigator;
+        const invProviderName = investigatorCfg?.provider ?? review.main.provider;
+        const invProviderDef = investigatorCfg?.enabled ? providerByRef(invProviderName) : undefined;
+        if (investigatorCfg?.enabled && !invProviderDef) {
+          console.error(`${id}: investigator provider '${invProviderName}' not found; using single-call verifier.`);
         }
-        if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
+        const runInvestigatorFlow = async (
+          triggers: InvestigatorTrigger[],
+          reasons: string[]
+        ): Promise<boolean> => {
+          if (!investigatorCfg || !invProviderDef) return false;
+          const inv = await runInvestigator({
+            agentName: `${review.id}:investigator`,
+            providerName: invProviderName,
+            provider: invProviderDef,
+            targets,
+            evidence,
+            root: repoRoot,
+            repoFiles: repoIndex.files,
+            config: investigatorCfg,
+            triggers,
+            reasons,
+            keys,
+            sessionId,
+            deadlineAt,
+            runBudget,
+            agentBudget: createTokenBudget(maxTokensPerAgent),
+            runCostBudget,
+            maxOutputTokens,
+          });
+          for (const spend of inv.spends) {
+            agents.push({
+              review: review.id,
+              agent: spend.agent,
+              provider: invProviderName,
+              model: spend.model,
+              role: "investigator",
+              synthesis: false,
+              outcome: spend.outcome,
+              seconds: spend.seconds,
+              attempts: spend.attempts,
+              usage: spend.usage,
+              pricing: spend.pricing,
+              ...(spend.outcome !== "ok" && inv.error ? { error: inv.error } : {}),
+            });
+          }
+          if (inv.outcome === "ok" && applyVerdicts(inv.verdicts)) return true;
+          return false;
+        };
+
+        let investigatorHandled = false;
+        if (investigatorCfg?.enabled && invProviderDef) {
+          const crossFile = detectCrossFileReferences(
+            repoRoot,
+            repoIndex.files,
+            targets.map((t) => t.finding.file)
+          );
+          const decision = decideInvestigator(investigatorCfg, {
+            risk: effortPlan.risk,
+            findings: targets.map((t) => t.finding),
+            crossFile,
+          });
+          if (decision.run) {
+            investigatorHandled = await runInvestigatorFlow(decision.triggers, decision.reasons);
+          }
+        }
+        if (!investigatorHandled) {
+          let verificationFailed = false;
           try {
-            const r2 = await runTextAgentWithFallback({
+            const provider = providerFor(review.main);
+            const r = await runTextAgentWithFallback({
               ...verifierOpts,
-              providerName: escalationCfg.to,
-              provider: escalationProvider,
+              providerName: review.main.provider,
+              provider,
               agentBudget: verifierAgentBudget,
             });
-            recordVerifier(r2, escalationCfg.to, escalationProvider, true);
-            if (r2.outcome === "ok" && r2.text.trim()) applyVerifier(r2.text);
+            recordVerifier(r, review.main.provider, provider);
+            if (r.outcome === "ok" && r.text.trim()) {
+              if (!applyVerifier(r.text)) verificationFailed = true;
+            } else {
+              verificationFailed = true;
+            }
           } catch (e) {
-            // Keep first-pass findings; escalation is fail-safe.
-            recordFailedVerifier(e, escalationCfg.to, escalationProvider, true);
+            // Fail-safe: keep every finding when verification fails.
+            verificationFailed = true;
+            recordFailedVerifier(e, review.main.provider, providerFor(review.main));
+          }
+          if (
+            verificationFailed &&
+            investigatorCfg?.enabled &&
+            investigatorCfg.triggers.includes("verification-failed") &&
+            invProviderDef
+          ) {
+            investigatorHandled = await runInvestigatorFlow(["verification-failed"], ["verification failed"]);
+          }
+          if (
+            verificationFailed &&
+            !investigatorHandled &&
+            escalationCfg &&
+            shouldEscalateVerification(escalationCfg) &&
+            escalationProvider
+          ) {
+            try {
+              const r2 = await runTextAgentWithFallback({
+                ...verifierOpts,
+                providerName: escalationCfg.to,
+                provider: escalationProvider,
+                agentBudget: verifierAgentBudget,
+              });
+              recordVerifier(r2, escalationCfg.to, escalationProvider, true);
+              if (r2.outcome === "ok" && r2.text.trim()) applyVerifier(r2.text);
+            } catch (e) {
+              // Keep first-pass findings; escalation is fail-safe.
+              recordFailedVerifier(e, escalationCfg.to, escalationProvider, true);
+            }
           }
         }
       }
@@ -513,7 +597,11 @@ function score(
     // Optional escalation failures are accounted in cost/usage but do not
     // invalidate the completed first pass.
     const failed = r.agents.filter(
-      (a) => a.role !== "escalated" && a.outcome !== "ok" && a.outcome !== "no-findings"
+      (a) =>
+        a.role !== "escalated" &&
+        a.role !== "investigator" &&
+        a.outcome !== "ok" &&
+        a.outcome !== "no-findings"
     );
     if (failed.length) incomplete.push(`${c.id} (${failed.map((a) => `${a.agent}: ${a.outcome}`).join(", ")})`);
     const sc = scoreCase(c, r.findings, opts);
