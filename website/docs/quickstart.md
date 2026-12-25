@@ -69,12 +69,15 @@ Create `.github/openreview.yml` (OpenCode Go example — swap provider for other
 
 ```yaml
 version: 1
+defaults:
+  max_output_tokens: 64000 # allow the 64k Hy4.1 output cap (default ceiling is 16000)
 providers:
   go:
     protocol: openai-chat
-    model: glm-5.3-flash
-    base_url: https://opencode.ai/zen/go/v1
+    model: hy4-flash
+    base_url: https://opencode.ai/inference/go/openai/v1
     key_from: secrets.OPENCODE_API_KEY
+    extra_body: { max_tokens: 64000, reasoning_effort: "none" }
 reviews:
   - id: general-quality
     main:
@@ -86,6 +89,9 @@ reviews:
         instructions: "Bugs, races, missing tests."
     verdict: { mode: comment }
 ```
+
+Need budgets, context, fallback, escalation, or multiple reviews? Start at the
+[configuration overview](./configuration) after the first run.
 
 ## 4. Open a PR
 

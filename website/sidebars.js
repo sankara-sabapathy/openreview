@@ -4,8 +4,27 @@ const sidebars = {
     Docs: [
       "intro",
       "quickstart",
-      "configuration",
-      "templates",
+      {
+        type: "category",
+        label: "Guides",
+        collapsed: false,
+        items: ["multi-review", "conversation", "self-hosted", "troubleshooting"],
+      },
+      {
+        type: "category",
+        label: "Configuration reference",
+        link: { type: "doc", id: "configuration" },
+        collapsed: false,
+        items: [
+          "configuration/defaults",
+          "configuration/reviews",
+          "configuration/context-and-analysis",
+          "configuration/budgets-and-caching",
+          "configuration/feedback-and-memory",
+          "templates",
+          "versioning",
+        ],
+      },
       {
         type: "category",
         label: "Providers",
@@ -18,11 +37,6 @@ const sidebars = {
           "providers/custom",
         ],
       },
-      "multi-review",
-      "conversation",
-      "self-hosted",
-      "versioning",
-      "troubleshooting",
     ],
   },
 };
