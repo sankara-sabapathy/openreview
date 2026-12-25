@@ -35,6 +35,7 @@ import {
   type AgentOutcome,
   type Usage,
   type ModelLeg,
+  type TokenBudget,
 } from "./providers.js";
 import { labelFindings, renderPriorFindings, type Synthesis } from "./synthesis.js";
 import { matchesAny, filterIgnored, dedupeFindings, resolveNoise, applyNoiseControls, splitDiff, scopeDiff, parseHunkRanges, validateFindingFiles, applySuppression } from "./reviewer.js";
@@ -207,15 +208,16 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
       scope: BenchScope,
       isMain: boolean,
       subFlags = { diff: false, context: false },
-      override?: { providerName: string; provider: ProviderConfig }
+      override?: { providerName: string; provider: ProviderConfig },
+      sharedAgentBudget?: TokenBudget
     ) => {
       const a = scope.def;
       const provider = override?.provider ?? providerFor(a);
       const providerName = override?.providerName ?? a.provider;
-      const agentBudget = createTokenBudget(maxTokensPerAgent);
+      const agentBudget = sharedAgentBudget ?? createTokenBudget(maxTokensPerAgent);
       return async (priorFindings?: string): Promise<BenchTask> => {
         const t0 = Date.now();
-        const flags = override
+        const cacheFlags = override
           ? { diff: false, context: false }
           : isMain
             ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
@@ -227,7 +229,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             maxDiffChars: config.defaults.max_diff_chars ?? 80000, sessionId,
             contextBlock: priorFindings !== undefined ? undefined : scope.contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
-            cacheDiff: flags.diff, cacheContext: flags.context,
+            cacheDiff: cacheFlags.diff, cacheContext: cacheFlags.context,
             runBudget, agentBudget, runCostBudget, maxOutputTokens,
           });
           return {
@@ -247,7 +249,8 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       };
     };
-    const mainTask = makeTask(mainScope, true);
+    const mainAgentBudget = createTokenBudget(maxTokensPerAgent);
+    const mainTask = makeTask(mainScope, true, undefined, undefined, mainAgentBudget);
     const subEntries = subScopes.map((scope, i) => {
       const f = cachePlan.subs[i];
       return { thunk: makeTask(scope, false, f), warm: f.diff || f.context ? subGroups[i] : undefined };
@@ -278,10 +281,11 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     });
     if (escalationCfg && escalationProvider) {
       const currentAnalyzer = fs.filter((f) => f.agent === "analyzer");
+      const noiseVisible = applyNoiseControls(fs, noise).visible;
       const decision = decideEscalation(escalationCfg, {
         risk: effortPlan.risk,
-        findings: fs,
-        analyzerFindings: applyNoiseControls(currentAnalyzer, noise).visible,
+        findings: noiseVisible,
+        analyzerFindings: noiseVisible.filter((f) => f.agent === "analyzer"),
       });
       if (decision.escalate) {
         const modelFindings = fs.filter((f) => f.agent !== "analyzer");
@@ -293,7 +297,8 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
           mainScope,
           true,
           { diff: false, context: false },
-          { providerName: escalationCfg.to, provider: escalationProvider }
+          { providerName: escalationCfg.to, provider: escalationProvider },
+          mainAgentBudget
         );
         const escResult = await escTask(priorBlock);
         const usable = escResult.outcome === "ok" || escResult.outcome === "no-findings";
@@ -373,19 +378,51 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
           runCostBudget,
           maxOutputTokens: Math.min(maxOutputTokens, 1200),
         };
+        const verifierAgentBudget = createTokenBudget(maxTokensPerAgent);
         const recordVerifier = (
           r: Awaited<ReturnType<typeof runTextAgentWithFallback>>,
           providerName: string,
-          provider: ProviderConfig
+          provider: ProviderConfig,
+          escalated = false
         ) => {
           if (r.attempts > 0 || r.usage) {
             agents.push({
-              review: review.id, agent: `${review.id}:verifier`, provider: providerName,
-              model: r.model, role: "verifier", synthesis: false, outcome: r.outcome,
-              seconds: r.seconds, attempts: r.attempts, usage: r.usage,
+              review: review.id,
+              agent: `${review.id}:verifier${escalated ? ":escalated" : ""}`,
+              provider: providerName,
+              model: r.model,
+              role: escalated ? "escalated" : "verifier",
+              synthesis: false,
+              outcome: r.outcome,
+              seconds: r.seconds,
+              attempts: r.attempts,
+              usage: r.usage,
               pricing: r.legs?.[r.legs.length - 1]?.pricing ?? provider.pricing,
             });
           }
+        };
+        const recordFailedVerifier = (
+          e: unknown,
+          providerName: string,
+          provider: ProviderConfig,
+          escalated = false
+        ) => {
+          const failed = e instanceof AgentFailedError ? e : null;
+          if (!failed || (failed.attempts <= 0 && !failed.usageTotal)) return;
+          agents.push({
+            review: review.id,
+            agent: `${review.id}:verifier${escalated ? ":escalated" : ""}`,
+            provider: providerName,
+            model: provider.model,
+            role: escalated ? "escalated" : "verifier",
+            synthesis: false,
+            outcome: "error",
+            seconds: failed.seconds,
+            attempts: failed.attempts,
+            usage: failed.usageTotal ?? null,
+            pricing: provider.pricing,
+            error: (e as Error).message,
+          });
         };
         const applyVerifier = (text: string): boolean => {
           const verdicts = parseVerifierVerdicts(text);
@@ -400,7 +437,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             ...verifierOpts,
             providerName: review.main.provider,
             provider,
-            agentBudget: createTokenBudget(maxTokensPerAgent),
+            agentBudget: verifierAgentBudget,
           });
           recordVerifier(r, review.main.provider, provider);
           if (r.outcome === "ok" && r.text.trim()) {
@@ -408,9 +445,10 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
           } else {
             verificationFailed = true;
           }
-        } catch {
+        } catch (e) {
           // Fail-safe: keep every finding when verification fails.
           verificationFailed = true;
+          recordFailedVerifier(e, review.main.provider, providerFor(review.main));
         }
         if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
           try {
@@ -418,12 +456,13 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
               ...verifierOpts,
               providerName: escalationCfg.to,
               provider: escalationProvider,
-              agentBudget: createTokenBudget(maxTokensPerAgent),
+              agentBudget: verifierAgentBudget,
             });
-            recordVerifier(r2, escalationCfg.to, escalationProvider);
+            recordVerifier(r2, escalationCfg.to, escalationProvider, true);
             if (r2.outcome === "ok" && r2.text.trim()) applyVerifier(r2.text);
-          } catch {
+          } catch (e) {
             // Keep first-pass findings; escalation is fail-safe.
+            recordFailedVerifier(e, escalationCfg.to, escalationProvider, true);
           }
         }
       }

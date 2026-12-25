@@ -51066,7 +51066,7 @@ async function run() {
             // (an eager promise is already in flight, so the cap would be a no-op).
             // The optional argument is the synthesizer's <prior_findings> block,
             // known only once the subagents have finished.
-            const makeTask = (a, isMain, view, subFlags = { diff: false, context: false }, gateGroup, override) => {
+            const makeTask = (a, isMain, view, subFlags = { diff: false, context: false }, gateGroup, override, sharedAgentBudget) => {
                 let provider = override?.provider ?? config.providers[a.provider];
                 if (!provider) {
                     if (a.provider.includes(".")) {
@@ -51080,8 +51080,9 @@ async function run() {
                 }
                 const p = provider;
                 const providerName = override?.providerName ?? a.provider;
-                // Per-agent ledger survives batches, retries, and fallback legs.
-                const agentBudget = createTokenBudget(maxTokensPerAgent);
+                // Per-agent ledger survives batches, retries, fallback legs, and an
+                // escalation pass sharing the same agent's allowance.
+                const agentBudget = sharedAgentBudget ?? createTokenBudget(maxTokensPerAgent);
                 const failedTask = (e) => {
                     const msg = e.message;
                     logWarning(`Agent ${a.name} failed: ${msg}`);
@@ -51160,7 +51161,10 @@ async function run() {
                     };
                 };
                 return async (priorFindings) => {
-                    const flags = override
+                    // Cache flags only mark prompt blocks cacheable; diff/context are
+                    // still sent below according to priorFindings. Escalation is a
+                    // different model, so it does not advertise shared cache blocks.
+                    const cacheFlags = override
                         ? { diff: false, context: false }
                         : isMain
                             ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
@@ -51185,8 +51189,8 @@ async function run() {
                             // inherits each finding's status through its cited sources.
                             priorReview: !isMain ? priorReview : undefined,
                             suggestFixes: review.suggest_fixes ?? true,
-                            cacheDiff: flags.diff,
-                            cacheContext: flags.context,
+                            cacheDiff: cacheFlags.diff,
+                            cacheContext: cacheFlags.context,
                             runBudget,
                             agentBudget,
                             runCostBudget,
@@ -51194,8 +51198,8 @@ async function run() {
                         });
                         // Cross-review warm-once: first call for a shared prefix writes the
                         // provider cache; same-key calls from other reviews wait for it.
-                        const gateKey = flags.diff || flags.context
-                            ? `${gateGroup ?? a.name}|${view.key}|b${i}|${flags.context ? "ctx" : "diff"}`
+                        const gateKey = cacheFlags.diff || cacheFlags.context
+                            ? `${gateGroup ?? a.name}|${view.key}|b${i}|${cacheFlags.context ? "ctx" : "diff"}`
                             : "";
                         return gateKey ? cacheWarmGate.run(gateKey, run) : run();
                     };
@@ -51250,7 +51254,8 @@ async function run() {
             });
             const subTasks = subEntries.map((e) => () => e.thunk());
             const subWarmGroups = subEntries.map((e) => e.warm);
-            const mainTask = makeTask(mainDef, true, mainView, undefined, mainGroup);
+            const mainAgentBudget = createTokenBudget(maxTokensPerAgent);
+            const mainTask = makeTask(mainDef, true, mainView, undefined, mainGroup, undefined, mainAgentBudget);
             const mainWarmGroup = !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
             // Bounded fan-out (issue #51), with one warm-up call per same-model
             // group (M3) so siblings read the cached prefix instead of all missing.
@@ -51310,16 +51315,17 @@ async function run() {
             });
             if (escalationCfg && escalationProvider) {
                 const currentAnalyzer = findings.filter((f) => f.agent === "analyzer");
+                const noiseVisible = applyNoiseControls(findings, noise).visible;
                 const decision = decideEscalation(escalationCfg, {
                     risk: effortPlan.risk,
-                    findings,
-                    analyzerFindings: applyNoiseControls(currentAnalyzer, noise).visible,
+                    findings: noiseVisible,
+                    analyzerFindings: noiseVisible.filter((f) => f.agent === "analyzer"),
                 });
                 if (decision.escalate) {
                     const modelFindings = findings.filter((f) => f.agent !== "analyzer");
                     const useSynthesis = modelFindings.length > 0 || synthesis !== undefined;
                     const priorBlock = useSynthesis ? renderPriorFindings(labelFindings(modelFindings)) : undefined;
-                    const escalationTask = makeTask(mainDef, true, mainView, { diff: false, context: false }, undefined, { providerName: escalationCfg.to, provider: escalationProvider });
+                    const escalationTask = makeTask(mainDef, true, mainView, { diff: false, context: false }, undefined, { providerName: escalationCfg.to, provider: escalationProvider }, mainAgentBudget);
                     logInfo(`Review ${review.id}: escalating to ${escalationCfg.to} (${decision.reasons.join("; ")})`);
                     const escalated = escalationTask ? await escalationTask(priorBlock) : null;
                     const usable = escalated && (escalated.outcome === "ok" || escalated.outcome === "no-findings");
@@ -51368,7 +51374,7 @@ async function run() {
                             const prev = results[mainIdx];
                             const mergedError = escalated.error ?? prev.error;
                             results[mainIdx] = {
-                                findings: escalated.findings,
+                                findings: findings.filter((f) => f.agent !== "analyzer"),
                                 usage: addUsage(prev.usage, escalated.usage),
                                 pricing: escalated.pricing ?? prev.pricing,
                                 seconds: prev.seconds + escalated.seconds,
@@ -51377,8 +51383,10 @@ async function run() {
                                 endedAt: Math.max(prev.endedAt, escalated.endedAt),
                                 outcome: escalated.outcome,
                                 agent: prev.agent,
-                                providerName: escalated.providerName,
-                                model: escalated.model,
+                                providerName: prev.providerName === escalated.providerName
+                                    ? escalated.providerName
+                                    : `${prev.providerName} → ${escalated.providerName}`,
+                                model: prev.model === escalated.model ? escalated.model : `${prev.model} → ${escalated.model}`,
                                 synthesis: escalated.synthesis,
                                 legs: [...legsOf(prev), ...legsOf(escalated)],
                                 ...(mergedError ? { error: mergedError } : {}),
@@ -51475,10 +51483,11 @@ async function run() {
                             runCostBudget,
                             maxOutputTokens: Math.min(maxOutputTokens, 1200),
                         };
-                        const recordVerifierSpend = (r, provider) => {
+                        const verifierAgentBudget = createTokenBudget(maxTokensPerAgent);
+                        const recordVerifierSpend = (r, provider, agentLabel = `${review.id}:verifier`) => {
                             if (r.attempts > 0 || r.usage) {
                                 verificationSpends.push({
-                                    agent: `${review.id}:verifier`,
+                                    agent: agentLabel,
                                     model: r.model,
                                     usage: r.usage,
                                     pricing: r.legs?.[r.legs.length - 1]?.pricing ?? provider.pricing,
@@ -51488,6 +51497,23 @@ async function run() {
                                     endedAt: r.endedAt,
                                 });
                             }
+                        };
+                        const recordFailedVerifierSpend = (e, provider, agentLabel) => {
+                            const failed = e instanceof AgentFailedError ? e : null;
+                            if (!failed || (failed.attempts <= 0 && !failed.usageTotal))
+                                return;
+                            const legs = e instanceof ChainFailedError ? e.legs : [];
+                            const last = legs[legs.length - 1];
+                            verificationSpends.push({
+                                agent: agentLabel,
+                                model: last?.model ?? provider.model,
+                                usage: failed.usageTotal ?? null,
+                                pricing: last?.pricing ?? provider.pricing,
+                                seconds: failed.seconds,
+                                attempts: failed.attempts,
+                                startedAt: failed.startedAt,
+                                endedAt: failed.endedAt,
+                            });
                         };
                         const applyVerifierResult = (text, label, droppedNotePrefix) => {
                             const verdicts = parseVerifierVerdicts(text);
@@ -51518,7 +51544,7 @@ async function run() {
                                 ...verifierOpts,
                                 providerName: review.main.provider,
                                 provider: providerDef,
-                                agentBudget: createTokenBudget(maxTokensPerAgent),
+                                agentBudget: verifierAgentBudget,
                             });
                             recordVerifierSpend(r, providerDef);
                             if (r.outcome === "ok" && r.text.trim()) {
@@ -51533,6 +51559,7 @@ async function run() {
                         }
                         catch (e) {
                             verificationFailed = true;
+                            recordFailedVerifierSpend(e, providerDef, `${review.id}:verifier`);
                             logWarning(`Review ${review.id}: verifier failed (${e.message.slice(0, 160)}); keeping all findings.`);
                         }
                         // R6 escalation on failed verification: retry the same bounded
@@ -51544,9 +51571,9 @@ async function run() {
                                     ...verifierOpts,
                                     providerName: escalationCfg.to,
                                     provider: escalationProvider,
-                                    agentBudget: createTokenBudget(maxTokensPerAgent),
+                                    agentBudget: verifierAgentBudget,
                                 });
-                                recordVerifierSpend(r2, escalationProvider);
+                                recordVerifierSpend(r2, escalationProvider, `${review.id}:verifier:escalated`);
                                 if (r2.outcome === "ok" &&
                                     r2.text.trim() &&
                                     applyVerifierResult(r2.text, "escalated verifier", `> 🔎 \`${review.id}\`: escalated verifier`)) {
@@ -51557,6 +51584,7 @@ async function run() {
                                 }
                             }
                             catch (e) {
+                                recordFailedVerifierSpend(e, escalationProvider, `${review.id}:verifier:escalated`);
                                 logWarning(`Review ${review.id}: escalated verifier failed (${e.message.slice(0, 160)}); keeping all findings.`);
                             }
                         }
