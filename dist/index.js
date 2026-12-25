@@ -49698,31 +49698,107 @@ function summarizeUsage(records) {
 function selectInlineFindings(reviews) {
     return reviews.filter((r) => r.postInline).flatMap((r) => r.findings);
 }
-/** Decide which shared evidence blocks are actually reused by another
- * same-model call. Caching only blocks with real reuse keeps a lone call (or
- * a block used once) from paying an explicit cache-write premium.
- * - subs: diff is shared with same-group siblings and with main; context is
- *   shared among same-group subs (and with main only in parallel mode).
- * - main plain (no findings): uses diff+context, reading what subs warmed.
- * - main synth: never gets context, so only the diff can hit. */
-function planPromptCache(opts) {
-    const main = opts.mainGroup ?? "";
-    const subs = opts.subGroups.map((g) => g ?? "");
-    const sameSubs = (g) => (g ? subs.filter((x) => x === g).length : 0);
-    const mainSubs = sameSubs(main);
-    const subFlags = subs.map((g) => {
+/** Cross-review cache planning (R3): count diff/context consumers per cache
+ * group across ALL reviews, so two independent reviews on the same model and
+ * byte-identical scoped prefix share one warm-up/cache group. Group keys
+ * already include the view/scope key, so different scopes never match. */
+function planPromptCacheAcross(plans) {
+    const diffCounts = new Map();
+    const contextCounts = new Map();
+    const bump = (m, g) => {
         if (!g)
-            return { diff: false, context: false };
-        const same = sameSubs(g);
-        const withMain = same + (main === g ? 1 : 0);
-        if (opts.parallel)
-            return { diff: withMain >= 2, context: withMain >= 2 };
-        return { diff: withMain >= 2, context: same >= 2 };
+            return;
+        m.set(g, (m.get(g) ?? 0) + 1);
+    };
+    for (const p of plans) {
+        bump(diffCounts, p.mainGroup);
+        if (p.parallel)
+            bump(contextCounts, p.mainGroup);
+        for (const g of p.subGroups) {
+            bump(diffCounts, g);
+            bump(contextCounts, g);
+        }
+    }
+    const n = (m, g) => (g ? m.get(g) ?? 0 : 0);
+    return plans.map((p) => {
+        const subFlags = p.subGroups.map((g) => g ? { diff: n(diffCounts, g) >= 2, context: n(contextCounts, g) >= 2 } : { diff: false, context: false });
+        const mainPlain = {
+            diff: n(diffCounts, p.mainGroup) >= 2,
+            context: n(contextCounts, p.mainGroup) >= 2,
+        };
+        return {
+            mainSynth: { diff: mainPlain.diff, context: false },
+            mainPlain,
+            subs: subFlags,
+        };
     });
-    const mainPlain = opts.parallel
-        ? { diff: mainSubs >= 1, context: mainSubs >= 1 }
-        : { diff: mainSubs >= 1, context: mainSubs >= 2 };
-    return { mainSynth: { diff: mainPlain.diff, context: false }, mainPlain, subs: subFlags };
+}
+function planPromptCache(opts) {
+    return planPromptCacheAcross([opts])[0];
+}
+/** Synchronous planning barrier across concurrently running reviews: each task
+ * submits its local cache-group plan (or skips), and once all have reported,
+ * flags are resolved from the cross-review consumer counts. */
+class CachePlanCoordinator {
+    entries = [];
+    constructor(total) {
+        this.entries = new Array(total).fill(undefined);
+    }
+    settle() {
+        if (this.entries.some((e) => e === undefined))
+            return;
+        const active = [];
+        this.entries.forEach((e, i) => {
+            if (e && e.input)
+                active.push({ index: i, input: e.input });
+        });
+        const planned = planPromptCacheAcross(active.map((a) => a.input));
+        active.forEach((a, k) => this.entries[a.index].resolve(planned[k]));
+        this.entries.forEach((e) => {
+            if (e && !e.input)
+                e.resolve(null);
+        });
+    }
+    request(index, input) {
+        return new Promise((resolve) => {
+            this.entries[index] = { input, resolve };
+            this.settle();
+        });
+    }
+    skip(index) {
+        if (this.entries[index])
+            return;
+        this.entries[index] = { input: null, resolve: () => { } };
+        this.settle();
+    }
+    abandon(index) {
+        if (this.entries[index])
+            return;
+        this.entries[index] = { input: null, resolve: () => { } };
+        this.settle();
+    }
+}
+/** Cross-review warm-once gate: the first caller for a prefix key runs the
+ * request (writing the provider cache); later callers wait for it to finish,
+ * then run concurrently on the warm prefix. */
+class CacheWarmGate {
+    doors = new Map();
+    async run(key, fn) {
+        const prior = this.doors.get(key);
+        if (prior) {
+            await prior;
+            return fn();
+        }
+        let open;
+        const done = new Promise((resolve) => (open = resolve));
+        this.doors.set(key, done);
+        try {
+            return await fn();
+        }
+        finally {
+            open();
+        }
+    }
 }
 /** Bounded pool with one cache-warming call per same-group batch. Siblings in
  * a group wait for the first call to finish (writing the provider cache)
@@ -50139,7 +50215,18 @@ async function run() {
             seenReviewSignatures.add(reviewSig);
             return true;
         });
-        const runReviewTask = async (review) => {
+        // Shared across reviews (R3): identical evidence views/analyzer results are
+        // built once, cache flags are settled across all reviews, and one warm-up
+        // call writes each shared prefix before siblings read it.
+        const sharedViews = new Map();
+        const sharedAnalyzers = new Map();
+        const cacheWarmGate = new CacheWarmGate();
+        const cacheCoordinator = new CachePlanCoordinator(uniqueReviews.length);
+        // Cross-review cache planning needs every review to report before any call
+        // starts, which is safe only when all reviews can be in flight together;
+        // with a smaller concurrency limit fall back to per-review planning.
+        const crossReviewCache = maxParallelReviews >= uniqueReviews.length;
+        const runReviewTask = async (review, taskIndex) => {
             const diffCoverage = [];
             const routingNotes = [];
             const verificationNotes = [];
@@ -50169,6 +50256,7 @@ async function run() {
                     ? "no new commits since the last review"
                     : "no new in-scope changes";
                 logInfo(`Review ${review.id}: incremental carry (${why}); ${p.findings.length} prior finding(s) stand.`);
+                cacheCoordinator.skip(taskIndex);
                 return {
                     entry: {
                         id: review.id,
@@ -50196,6 +50284,7 @@ async function run() {
             const scopedFiles = incActive ? incScoped : fullScoped;
             if (scopedFiles.length === 0) {
                 logInfo(`Review ${review.id}: no matching paths, skipped.`);
+                cacheCoordinator.skip(taskIndex);
                 return { coverage: diffCoverage, routing: routingNotes, verification: verificationNotes };
             }
             // Scoped diff (issue #47). `if_paths` used to decide only *whether* a
@@ -50225,9 +50314,15 @@ async function run() {
             // their exact findings are evidence for agents and also merged into the
             // final review deterministically (no model call).
             const analyzerStartedAt = Date.now();
-            const analyzerFindings = config.defaults.analyzers
-                ? analyzeDiff(useParsed, scopedFiles, { level: effortPlan.analyzerLevel })
-                : [];
+            const analyzerKey = `${incActive ? "inc" : "full"}|${effortPlan.analyzerLevel}|${scopedFiles.slice().sort().join("\n")}`;
+            let analyzerFindings = sharedAnalyzers.get(analyzerKey);
+            if (!analyzerFindings) {
+                analyzerFindings = config.defaults.analyzers
+                    ? analyzeDiff(useParsed, scopedFiles, { level: effortPlan.analyzerLevel })
+                    : [];
+                if (config.defaults.analyzers)
+                    sharedAnalyzers.set(analyzerKey, analyzerFindings);
+            }
             const analyzersSeconds = (Date.now() - analyzerStartedAt) / 1000;
             if (analyzerFindings.length > 0) {
                 logInfo(`Review ${review.id}: built-in analyzers found ${analyzerFindings.length} deterministic finding(s).`);
@@ -50237,6 +50332,20 @@ async function run() {
             // is built per batch and includes only analyzer evidence for that batch.
             const buildView = (files, label, contextFiles) => {
                 const maxDiffChars = config.defaults.max_diff_chars ?? 80000;
+                const maxContextChars = review.max_context_chars ?? config.defaults.max_context_chars ?? 20000;
+                const viewKey = JSON.stringify([
+                    files.slice().sort(),
+                    contextFiles.slice().sort(),
+                    contextMode ?? null,
+                    includeFullFiles,
+                    maxContextChars,
+                    effortPlan.analyzerLevel,
+                    config.defaults.analyzers ? "analyzers" : "no-analyzers",
+                    incActive ? "inc" : "full",
+                ]);
+                const cachedView = sharedViews.get(viewKey);
+                if (cachedView)
+                    return cachedView;
                 const viewDiff = scopeDiff(files, useParsed, baseFiles.length);
                 let batches;
                 if (viewDiff.length <= maxDiffChars) {
@@ -50278,11 +50387,13 @@ async function run() {
                         mode: contextMode,
                         changedRanges,
                         extraEvidence: evidence || undefined,
-                        maxContextChars: review.max_context_chars ?? config.defaults.max_context_chars ?? 20000,
+                        maxContextChars,
                         ignore: config.defaults.ignore ?? [],
                     }, repoIndex).block;
                 });
-                return { files, batches, contexts, key: JSON.stringify([files.slice().sort(), contextFiles.slice().sort()]) };
+                const view = { files, batches, contexts, key: viewKey };
+                sharedViews.set(viewKey, view);
+                return view;
             };
             // Prior-round carry for incremental reviews (issue #18). Rendered once
             // per review; subagents validate each entry, the synthesizer inherits
@@ -50349,7 +50460,16 @@ async function run() {
             const scopedGroup = (base, view) => (base ? `${base}|${view.key}` : undefined);
             const mainGroup = scopedGroup(groupOf(mainDef), mainView);
             const subGroups = subDefs.map((d, i) => scopedGroup(groupOf(d), subViews[i]));
-            const cachePlan = planPromptCache({ mainGroup, subGroups, parallel: !synthesize });
+            // Wait for every active review to submit its local groups, then count
+            // consumers across reviews (R3). Early-skipped reviews call skip().
+            const localCacheInput = { mainGroup, subGroups, parallel: !synthesize };
+            const cachePlan = crossReviewCache
+                ? (await cacheCoordinator.request(taskIndex, localCacheInput)) ?? {
+                    mainSynth: { diff: false, context: false },
+                    mainPlain: { diff: false, context: false },
+                    subs: subGroups.map(() => ({ diff: false, context: false })),
+                }
+                : planPromptCache(localCacheInput);
             const sharing = cachePlan.subs.filter((f) => f.diff || f.context).length;
             logInfo(`Review ${review.id}: launching ${1 + subDefs.length} agent(s) [${[mainDef, ...subDefs]
                 .map((a) => `${a.name}/${a.provider}`)
@@ -50362,7 +50482,7 @@ async function run() {
             // (an eager promise is already in flight, so the cap would be a no-op).
             // The optional argument is the synthesizer's <prior_findings> block,
             // known only once the subagents have finished.
-            const makeTask = (a, isMain, view, subFlags = { diff: false, context: false }) => {
+            const makeTask = (a, isMain, view, subFlags = { diff: false, context: false }, gateGroup) => {
                 let provider = config.providers[a.provider];
                 if (!provider) {
                     if (a.provider.includes(".")) {
@@ -50456,31 +50576,39 @@ async function run() {
                     const flags = isMain
                         ? (priorFindings !== undefined ? cachePlan.mainSynth : cachePlan.mainPlain)
                         : subFlags;
-                    const callBatch = (i) => runAgentWithFallback({
-                        agentName: a.name,
-                        providerName: a.provider,
-                        provider: p,
-                        instructions: a.instructions,
-                        diff: view.batches[i].diff,
-                        lang: config.defaults.lang ?? "en",
-                        keys,
-                        maxDiffChars: config.defaults.max_diff_chars ?? 80000,
-                        sessionId,
-                        // The synthesizer already gets the diff + findings; skipping the
-                        // cross-file context keeps that second full pass slimmer.
-                        contextBlock: priorFindings !== undefined ? undefined : view.contexts[i],
-                        deadlineAt,
-                        priorFindings,
-                        // Validation duty sits with the subagents; the synthesizer
-                        // inherits each finding's status through its cited sources.
-                        priorReview: !isMain ? priorReview : undefined,
-                        suggestFixes: review.suggest_fixes ?? true,
-                        cacheDiff: flags.diff,
-                        cacheContext: flags.context,
-                        runBudget,
-                        agentBudget,
-                        maxOutputTokens,
-                    });
+                    const callBatch = (i) => {
+                        const run = () => runAgentWithFallback({
+                            agentName: a.name,
+                            providerName: a.provider,
+                            provider: p,
+                            instructions: a.instructions,
+                            diff: view.batches[i].diff,
+                            lang: config.defaults.lang ?? "en",
+                            keys,
+                            maxDiffChars: config.defaults.max_diff_chars ?? 80000,
+                            sessionId,
+                            // The synthesizer already gets the diff + findings; skipping the
+                            // cross-file context keeps that second full pass slimmer.
+                            contextBlock: priorFindings !== undefined ? undefined : view.contexts[i],
+                            deadlineAt,
+                            priorFindings,
+                            // Validation duty sits with the subagents; the synthesizer
+                            // inherits each finding's status through its cited sources.
+                            priorReview: !isMain ? priorReview : undefined,
+                            suggestFixes: review.suggest_fixes ?? true,
+                            cacheDiff: flags.diff,
+                            cacheContext: flags.context,
+                            runBudget,
+                            agentBudget,
+                            maxOutputTokens,
+                        });
+                        // Cross-review warm-once: first call for a shared prefix writes the
+                        // provider cache; same-key calls from other reviews wait for it.
+                        const gateKey = flags.diff || flags.context
+                            ? `${gateGroup ?? a.name}|${view.key}|b${i}|${flags.context ? "ctx" : "diff"}`
+                            : "";
+                        return gateKey ? cacheWarmGate.run(gateKey, run) : run();
+                    };
                     const toTask = (result) => ({
                         findings: result.findings,
                         usage: result.usage,
@@ -50523,7 +50651,7 @@ async function run() {
             };
             const subEntries = [];
             subDefs.forEach((a, i) => {
-                const thunk = makeTask(a, false, subViews[i], cachePlan.subs[i]);
+                const thunk = makeTask(a, false, subViews[i], cachePlan.subs[i], subGroups[i]);
                 if (!thunk)
                     return;
                 const f = cachePlan.subs[i];
@@ -50531,7 +50659,7 @@ async function run() {
             });
             const subTasks = subEntries.map((e) => () => e.thunk());
             const subWarmGroups = subEntries.map((e) => e.warm);
-            const mainTask = makeTask(mainDef, true, mainView);
+            const mainTask = makeTask(mainDef, true, mainView, undefined, mainGroup);
             const mainWarmGroup = !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
             // Bounded fan-out (issue #51), with one warm-up call per same-model
             // group (M3) so siblings read the cached prefix instead of all missing.
@@ -50843,7 +50971,16 @@ async function run() {
             };
         };
         const reviewStartedAt = Date.now();
-        const reviewResults = await runReviewBatch(uniqueReviews, runReviewTask, maxParallelReviews);
+        const reviewResults = await runReviewBatch(uniqueReviews, async (review) => {
+            const idx = uniqueReviews.indexOf(review);
+            try {
+                return await runReviewTask(review, idx);
+            }
+            catch (e) {
+                cacheCoordinator.abandon(idx);
+                throw e;
+            }
+        }, maxParallelReviews);
         const stageTimings = [];
         for (const res of reviewResults) {
             if (res.entry)

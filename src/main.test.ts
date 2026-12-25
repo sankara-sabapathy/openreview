@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runPooled, runReviewBatch, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode, planPromptCache } from "./main.js";
+import { runPooled, runReviewBatch, getPrDiff, getIncrementalDiff, decideIncremental, loadConfig, MAX_DIFF_FILES, summarizeUsage, selectInlineFindings, checkoutHasPrCode, planPromptCache, planPromptCacheAcross, CachePlanCoordinator, CacheWarmGate } from "./main.js";
 
 describe("runPooled (issue #51)", () => {
   it("preserves result order regardless of completion order", async () => {
@@ -215,6 +215,71 @@ describe("planPromptCache (M3)", () => {
     const plan = planPromptCache({ mainGroup: "g", subGroups: ["g"], parallel: true });
     assert.deepEqual(plan.subs, [{ diff: true, context: true }]);
     assert.deepEqual(plan.mainPlain, { diff: true, context: true });
+  });
+});
+
+describe("cross-review cache sharing (R3)", () => {
+  it("counts same-model/same-view consumers across independent reviews", () => {
+    // Each review alone has one sub + main: within-review sharing would mark
+    // only diff. Across both reviews they share both diff and context.
+    const plans = planPromptCacheAcross([
+      { mainGroup: "g", subGroups: ["g"], parallel: false },
+      { mainGroup: "g", subGroups: ["g"], parallel: false },
+    ]);
+    assert.deepEqual(plans[0], {
+      mainSynth: { diff: true, context: false },
+      mainPlain: { diff: true, context: true },
+      subs: [{ diff: true, context: true }],
+    });
+    assert.deepEqual(plans[0], plans[1]);
+  });
+
+  it("different view keys in the group string never share cache flags", () => {
+    const plans = planPromptCacheAcross([
+      { mainGroup: "g|viewA", subGroups: ["g|viewA"], parallel: false },
+      { mainGroup: "g|viewB", subGroups: ["g|viewB"], parallel: false },
+    ]);
+    assert.deepEqual(plans[0].subs, [{ diff: true, context: false }]);
+    assert.deepEqual(plans[1].subs, [{ diff: true, context: false }]);
+    assert.deepEqual(plans[0].mainSynth, { diff: true, context: false });
+    assert.deepEqual(plans[1].mainSynth, { diff: true, context: false });
+  });
+
+  it("coordinator settles plans only after every review submits (or skips)", async () => {
+    const c = new CachePlanCoordinator(3);
+    const p0 = c.request(0, { mainGroup: "g", subGroups: ["g"], parallel: false });
+    c.skip(1); // e.g. incremental carry or no matching paths
+    let settled = false;
+    p0.then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(settled, false, "must wait for review 2");
+    const p2 = c.request(2, { mainGroup: "g", subGroups: ["g"], parallel: false });
+    const [r0, r2] = await Promise.all([p0, p2]);
+    assert.deepEqual(r0?.subs, [{ diff: true, context: true }]);
+    assert.deepEqual(r2?.subs, [{ diff: true, context: true }]);
+  });
+
+  it("warm gate lets one caller run first and then releases siblings concurrently", async () => {
+    const gate = new CacheWarmGate();
+    const events: string[] = [];
+    const call = (name: string) =>
+      gate.run("prefix", async () => {
+        events.push(`${name}:start`);
+        await new Promise((r) => setTimeout(r, 15));
+        events.push(`${name}:end`);
+      });
+    await Promise.all([call("a"), call("b"), call("c")]);
+    assert.equal(events[0], "a:start");
+    assert.equal(events[1], "a:end");
+    // b and c start only after a (the warmer) completed.
+    assert.deepEqual(events.slice(2).sort(), ["b:end", "b:start", "c:end", "c:start"]);
+    // Different prefix keys run independently.
+    const events2: string[] = [];
+    await Promise.all([
+      gate.run("k1", async () => { events2.push("x:start"); await new Promise((r) => setTimeout(r, 10)); events2.push("x:end"); }),
+      gate.run("k2", async () => { events2.push("y:start"); }),
+    ]);
+    assert.ok(events2.indexOf("y:start") < events2.indexOf("x:end"));
   });
 });
 

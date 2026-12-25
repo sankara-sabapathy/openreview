@@ -235,6 +235,14 @@ their instructions differ only in the tail.
   finishes, so they read the prefix instead of all missing together. Ungrouped
   agents are not delayed behind another group's warm-up. In synthesize mode
   `main` already runs after the subagents, so it reads the warmed diff prefix.
+- **Cross-review sharing.** When reviews run concurrently (`max_parallel_reviews`
+  covers them), cache flags are planned across all reviews: identical
+  scope/context views reuse the cached context build and analyzer results, and
+  same-model/same-view agents in different reviews share one cache group and
+  one warm-up gate. The view key includes files, context files, context mode,
+  budget, analyzer level, and incremental phase, so scoped reviews never share
+  out-of-scope bytes. If the review count exceeds the parallel limit, planning
+  falls back to per-review groups to avoid a cross-review barrier.
 - **Gateways that reject markers still work.** If an Anthropic-protocol gateway
   returns 400/422 mentioning `cache_control`, OpenReview warns and retries that
   call once without markers (the rejected request was not processed). A gateway
