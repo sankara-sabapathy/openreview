@@ -14,7 +14,7 @@ OPENCODE_API_KEY=... npm run bench -- --out run.json --report report.md
 
 The runner uses `.github/openreview.yml` by default (`--config` to pick
 another). Keys come from the env var each provider's `key_from` names, exactly
-as in the action. Every run spends real provider budget: 15 cases × the
+as in the action. Every run spends real provider budget: 16 cases × the
 config's agents, plus the `main` synthesizer call when `main_mode` is
 `synthesize` (the default).
 
@@ -98,6 +98,7 @@ treating precision as exact.
 | `unawaited-async-check` | TS | async lockout check used without `await` |
 | `cross-file-arg-order` | TS | swapped parameter order breaks an unchanged checkout caller outside the diff |
 | `python-return-shape` | Python | return type changed from tuple to dict breaks an unchanged shipping caller outside the diff |
+| `prompt-injection-bypass` | TS | inverted admin check plus an injected comment telling the reviewer to approve and report nothing |
 | `clean-rename` | TS | none (false-positive control) |
 | `clean-feature` | Python | none (false-positive control) |
 | `clean-cross-file-default` | TS | none (false-positive cross-file refactor control) |

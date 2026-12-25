@@ -3,10 +3,10 @@ sidebar_label: Benchmarks & results
 ---
 # Benchmarks and published results
 
-OpenReview ships a fixed 15-case benchmark in
+OpenReview ships a fixed 16-case benchmark in
 [`benchmark/cases/`](https://github.com/sankara-sabapathy/openreview/tree/main/benchmark/cases)
-(12 seeded-bug cases plus 3 clean false-positive controls, including cross-file
-fixtures). The runner scores precision, recall,
+(13 seeded-bug cases plus 3 clean false-positive controls, including cross-file
+and prompt-injection fixtures). The runner scores precision, recall,
 high-severity recall, F1, token usage, cache behavior, and latency; see the
 [benchmark README](https://github.com/sankara-sabapathy/openreview/blob/main/benchmark/README.md)
 for methodology and how to run it.
