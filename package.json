@@ -12,7 +12,8 @@
     "docs:validate": "node dist-src/validate.js",
     "probe:model": "node scripts/model-probe.mjs",
     "bench": "node dist-src/bench.js",
-    "bench:patches": "node scripts/bench-make-patches.mjs"
+    "bench:patches": "node scripts/bench-make-patches.mjs",
+    "feedback:rollup": "node dist-src/feedback-cli.js"
   },
   "dependencies": {
     "@actions/core": "^1.11.1",

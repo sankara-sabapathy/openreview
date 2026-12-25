@@ -114,6 +114,151 @@ export function renderFeedbackSummary(s: FeedbackSummary): string {
   return lines.join("\n");
 }
 
+/** Compact feedback payload emitted by the action (`outputs.feedback`). */
+export type FeedbackRecord = {
+  reactions?: number;
+  positive?: number;
+  negative?: number;
+  replies?: number;
+  inline?: number;
+  byReaction?: Record<string, number>;
+  suggestedSuppress?: string[];
+};
+
+export type FeedbackRollup = {
+  runs: number;
+  runsWithSignals: number;
+  reactions: number;
+  positive: number;
+  negative: number;
+  acceptanceRate: number | null;
+  replies: number;
+  inline: number;
+  byReaction: Record<string, number>;
+  suggestedSuppress: { pattern: string; runs: number }[];
+};
+
+const n = (v: unknown): number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+
+function asRecord(input: unknown): FeedbackRecord | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const raw = input as Record<string, unknown>;
+  if ("feedback" in raw) return asRecord(raw.feedback);
+  const hasKnown =
+    "reactions" in raw ||
+    "positive" in raw ||
+    "negative" in raw ||
+    "replies" in raw ||
+    "inline" in raw ||
+    "byReaction" in raw ||
+    "suggestedSuppress" in raw;
+  if (!hasKnown) return null;
+  const byReaction: Record<string, number> = {};
+  if (raw.byReaction && typeof raw.byReaction === "object" && !Array.isArray(raw.byReaction)) {
+    for (const [k, v] of Object.entries(raw.byReaction as Record<string, unknown>)) {
+      const count = n(v);
+      if (count > 0) byReaction[k] = count;
+    }
+  }
+  const suggestedSuppress = Array.isArray(raw.suggestedSuppress)
+    ? raw.suggestedSuppress.filter((p): p is string => typeof p === "string" && p.trim() !== "")
+    : [];
+  return {
+    reactions: n(raw.reactions),
+    positive: n(raw.positive),
+    negative: n(raw.negative),
+    replies: n(raw.replies),
+    inline: n(raw.inline),
+    ...(Object.keys(byReaction).length > 0 ? { byReaction } : {}),
+    suggestedSuppress,
+  };
+}
+
+function collectRecords(input: unknown, out: FeedbackRecord[]): void {
+  if (Array.isArray(input)) {
+    for (const item of input) collectRecords(item, out);
+    return;
+  }
+  const rec = asRecord(input);
+  if (rec) out.push(rec);
+}
+
+/** Aggregate per-run feedback outputs from many runs/artifacts. Invalid shapes
+ * are ignored; repeated suppression suggestions count once per run. */
+export function rollupFeedback(inputs: unknown[]): FeedbackRollup {
+  const records: FeedbackRecord[] = [];
+  collectRecords(inputs, records);
+  const byReaction: Record<string, number> = {};
+  const suggestions = new Map<string, number>();
+  let reactions = 0;
+  let positive = 0;
+  let negative = 0;
+  let replies = 0;
+  let inline = 0;
+  let runsWithSignals = 0;
+  for (const r of records) {
+    const p = r.positive ?? 0;
+    const neg = r.negative ?? 0;
+    const re = r.reactions ?? 0;
+    const rep = r.replies ?? 0;
+    reactions += re;
+    positive += p;
+    negative += neg;
+    replies += rep;
+    const inlineCount = r.inline ?? 0;
+    const suggestCount = (r.suggestedSuppress ?? []).length;
+    inline += inlineCount;
+    if (re > 0 || rep > 0 || inlineCount > 0 || suggestCount > 0) runsWithSignals++;
+    for (const [k, v] of Object.entries(r.byReaction ?? {})) {
+      byReaction[k] = (byReaction[k] ?? 0) + v;
+    }
+    for (const pattern of new Set(r.suggestedSuppress ?? [])) {
+      suggestions.set(pattern, (suggestions.get(pattern) ?? 0) + 1);
+    }
+  }
+  const denom = positive + negative;
+  return {
+    runs: records.length,
+    runsWithSignals,
+    reactions,
+    positive,
+    negative,
+    acceptanceRate: denom > 0 ? positive / denom : null,
+    replies,
+    inline,
+    byReaction,
+    suggestedSuppress: [...suggestions.entries()]
+      .map(([pattern, runs]) => ({ pattern, runs }))
+      .sort((a, b) => b.runs - a.runs || a.pattern.localeCompare(b.pattern)),
+  };
+}
+
+export function renderFeedbackRollup(r: FeedbackRollup): string {
+  const pct = r.acceptanceRate === null ? "n/a" : `${(r.acceptanceRate * 100).toFixed(1)}%`;
+  const lines = [
+    "### OpenReview feedback rollup",
+    "",
+    `Runs: ${r.runs} (${r.runsWithSignals} with signals) · reactions: ${r.reactions} (${r.positive} positive, ${r.negative} negative) · acceptance ${pct} · replies ${r.replies} · inline signals ${r.inline}`,
+  ];
+  const reactions = Object.entries(r.byReaction).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (reactions.length > 0) {
+    lines.push("", "| Reaction | Count |", "|---|---:|");
+    for (const [key, count] of reactions) lines.push(`| ${key} | ${count} |`);
+  }
+  if (r.suggestedSuppress.length > 0) {
+    lines.push(
+      "",
+      "Suggested suppressions (advisory — review before adding to `.github/openreview-memory.yml`):",
+      "",
+      "| Pattern | Runs |",
+      "|---|---:|",
+      ...r.suggestedSuppress.map((s) => `| \`${s.pattern.replace(/\|/g, "\\|")}\` | ${s.runs} |`)
+    );
+  }
+  return lines.join("\n");
+}
+
 export type MemoryParse = { suppress: string[]; invalid: string[] };
 
 /** Parse and validate the optional repo memory file. Only `suppress` regexes

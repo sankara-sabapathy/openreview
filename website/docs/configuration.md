@@ -237,10 +237,40 @@ or `max_verify_findings: 0` to disable by cap.
 After publishing, OpenReview collects reactions on its own issue comments and
 inline review comments (GitHub's embedded reaction counts) plus human reply
 counts. It logs a rollup, sets a `feedback` action output (compact JSON:
-reactions, positive/negative, acceptanceRate, replies, inline count, suggested
-suppressions) and appends a human-readable table to the Actions **step
-summary**. Inline comments with net negative reactions produce advisory
+reactions, positive/negative, byReaction, acceptanceRate, replies, inline count,
+suggested suppressions) and appends a human-readable table to the Actions
+**step summary**. Inline comments with net negative reactions produce advisory
 suppression regex suggestions in that summary; nothing is applied automatically.
+
+To aggregate feedback across runs, save each run's `feedback` output as JSON
+(usually uploaded as a workflow artifact) and run the rollup CLI over the files
+or a directory of them:
+
+```yaml
+# In the review workflow step that uses OpenReview:
+#   id: review
+#   uses: sankara-sabapathy/openreview@v1
+# ...
+- name: Save feedback signal
+  if: always()
+  run: echo '${{ steps.review.outputs.feedback }}' > feedback.json
+- uses: actions/upload-artifact@v4
+  if: always()
+  with:
+    name: openreview-feedback-${{ github.run_id }}
+    path: feedback.json
+```
+
+```sh
+npm run build
+npm run feedback:rollup -- path/to/feedback-dir          # Markdown report
+npm run feedback:rollup -- --json --out rollup.json dir/ # JSON artifact
+```
+
+The rollup reports total reactions, acceptance rate, replies, inline signals,
+per-reaction counts, and repeatedly suggested suppression patterns (advisory).
+Unreadable/invalid JSON files are skipped with a count; no files or no valid
+records exits non-zero.
 
 Optional reviewed memory lives in `defaults.memory_file` (default
 `.github/openreview-memory.yml`, `""` disables):
