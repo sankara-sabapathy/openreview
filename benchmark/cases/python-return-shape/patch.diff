@@ -1,0 +1,10 @@
+--- a/app/quantities.py
++++ b/app/quantities.py
+@@ -1,6 +1,6 @@
+ def parse_quantity(raw):
+     value, unit = raw.split(" ", 1)
+-    return int(value), unit
++    return {"value": int(value), "unit": unit}
+ 
+ def format_quantity(value, unit):
+     return f"{value} {unit}"

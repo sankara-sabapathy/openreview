@@ -1,0 +1,15 @@
+{
+  "id": "cross-file-arg-order",
+  "language": "TypeScript",
+  "description": "Swaps formatPrice parameters and updates the local helper. Existing checkout caller is unchanged.",
+  "bugs": [
+    {
+      "id": "param-order-break",
+      "file": "src/price.ts",
+      "lines": [1, 1],
+      "severity": "high",
+      "summary": "formatPrice swapped (cents, currency) to (currency, cents), but the unchanged checkout caller still passes totalCents first, so currency.toUpperCase() is called on a number at runtime.",
+      "keywords": ["argument", "parameter", "order", "swapped", "currency", "formatPrice", "caller", "checkout"]
+    }
+  ]
+}

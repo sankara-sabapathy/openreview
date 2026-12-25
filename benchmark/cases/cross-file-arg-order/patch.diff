@@ -1,0 +1,12 @@
+--- a/src/price.ts
++++ b/src/price.ts
+@@ -1,7 +1,7 @@
+-export function formatPrice(cents: number, currency: string): string {
++export function formatPrice(currency: string, cents: number): string {
+   return `${currency.toUpperCase()} ${(cents / 100).toFixed(2)}`;
+ }
+ 
+ export function priceLabel(cents: number, currency: string): string {
+-  return `Total: ${formatPrice(cents, currency)}`;
++  return `Total: ${formatPrice(currency, cents)}`;
+ }

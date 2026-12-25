@@ -120,6 +120,7 @@ live in [`benchmark/reports/`](./benchmark/reports):
   by default.
 - Method + how to reproduce: [`benchmark/README.md`](./benchmark/README.md) and
   [docs: Benchmarks & results](https://sankara-sabapathy.github.io/openreview/docs/benchmarks).
+- Research notes: [`docs/research/2026-12-25-bounded-evidence-investigator.md`](./docs/research/2026-12-25-bounded-evidence-investigator.md).
 
 ## BYOK
 

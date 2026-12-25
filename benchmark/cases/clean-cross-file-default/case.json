@@ -1,0 +1,6 @@
+{
+  "id": "clean-cross-file-default",
+  "language": "TypeScript",
+  "description": "Refactors area() internals while preserving its signature and default unit. Existing room caller stays compatible. No bugs.",
+  "bugs": []
+}

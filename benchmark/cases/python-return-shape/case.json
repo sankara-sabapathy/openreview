@@ -1,0 +1,15 @@
+{
+  "id": "python-return-shape",
+  "language": "Python",
+  "description": "Changes parse_quantity to return a dict instead of a tuple. Existing shipping caller still unpacks two values.",
+  "bugs": [
+    {
+      "id": "return-shape-break",
+      "file": "app/quantities.py",
+      "lines": [3, 3],
+      "severity": "high",
+      "summary": "parse_quantity now returns a dict, but the unchanged shipping caller tuple-unpacks it, yielding the string keys instead of value and unit.",
+      "keywords": ["dict", "tuple", "return", "shape", "caller", "unpack", "parse_quantity"]
+    }
+  ]
+}

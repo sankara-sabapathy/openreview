@@ -113,6 +113,9 @@ export type CaseScore = {
   fn: number;
   /** Extra findings on a bug already credited: neither TP nor FP. */
   duplicates: number;
+  /** High-severity seeded bugs and how many were found. */
+  highBugs: number;
+  highTp: number;
   found: string[];
   missed: string[];
   falsePositives: ScoredFinding[];
@@ -154,6 +157,8 @@ export function scoreCase(c: BenchCase, findings: ScoredFinding[], opts: ScoreOp
   });
   const found = c.bugs.filter((_, j) => owner[j] >= 0).map((b) => b.id);
   const missed = c.bugs.filter((_, j) => owner[j] < 0).map((b) => b.id);
+  const highBugs = c.bugs.filter((b) => b.severity === "high").length;
+  const highTp = c.bugs.filter((b, j) => b.severity === "high" && owner[j] >= 0).length;
   return {
     id: c.id,
     bugs: c.bugs.length,
@@ -162,6 +167,8 @@ export function scoreCase(c: BenchCase, findings: ScoredFinding[], opts: ScoreOp
     fp: falsePositives.length,
     fn: missed.length,
     duplicates,
+    highBugs,
+    highTp,
     found,
     missed,
     falsePositives,
@@ -176,6 +183,11 @@ export type Totals = {
   fp: number;
   fn: number;
   duplicates: number;
+  /** High-severity seeded bugs and how many were found. */
+  highBugs: number;
+  highTp: number;
+  /** Null when the cases seed no high-severity bugs. */
+  highRecall: number | null;
   /** Null when there were no non-duplicate findings: precision is undefined, not 0 or 1. */
   precision: number | null;
   /** Null when the cases seed no bugs. */
@@ -228,10 +240,13 @@ export function summarizeLatency(scores: CaseScore[]): LatencyTotals {
 }
 
 export function totals(scores: CaseScore[]): Totals {
-  const sum = (k: "bugs" | "findings" | "tp" | "fp" | "fn" | "duplicates") => scores.reduce((n, s) => n + s[k], 0);
+  const sum = (k: "bugs" | "findings" | "tp" | "fp" | "fn" | "duplicates" | "highBugs" | "highTp") =>
+    scores.reduce((n, s) => n + (s[k] ?? 0), 0);
   const tp = sum("tp");
   const fp = sum("fp");
   const bugs = sum("bugs");
+  const highBugs = sum("highBugs");
+  const highTp = sum("highTp");
   const precision = tp + fp > 0 ? tp / (tp + fp) : null;
   const recall = bugs > 0 ? tp / bugs : null;
   // P = R = 0 is a defined (bad) score, not an undefined one.
@@ -244,6 +259,9 @@ export function totals(scores: CaseScore[]): Totals {
     fp,
     fn: sum("fn"),
     duplicates: sum("duplicates"),
+    highBugs,
+    highTp,
+    highRecall: highBugs > 0 ? highTp / highBugs : null,
     precision,
     recall,
     f1,
@@ -267,6 +285,7 @@ export function renderReport(scores: CaseScore[], t: Totals, notes: string[] = [
     ...rows,
     "",
     `**Precision ${pct(t.precision)}** (${t.tp}/${t.tp + t.fp}) · **Recall ${pct(t.recall)}** (${t.tp}/${t.bugs}) · F1 ${pct(t.f1)}`,
+    ...(t.highBugs > 0 ? [`**High-severity recall ${pct(t.highRecall)}** (${t.highTp}/${t.highBugs})`] : []),
     `${t.cases} cases, ${t.findings} findings, ${t.duplicates} duplicate(s) not counted, ${t.cleanCaseFalsePositives} false positive(s) on clean cases.`,
   ];
   const usageScores = scores.filter((s) => s.usage && s.usage.calls > 0);
@@ -373,6 +392,9 @@ export function compareReport(base: BenchRunSummary, curr: BenchRunSummary): str
     ["FN", String(b.fn), String(c.fn), intDelta(b.fn, c.fn)],
     ["Precision", pctVal(b.precision), pctVal(c.precision), ppDelta(b.precision, c.precision)],
     ["Recall", pctVal(b.recall), pctVal(c.recall), ppDelta(b.recall, c.recall)],
+    ...(b.highBugs > 0 || c.highBugs > 0
+      ? ([["High-sev recall", pctVal(b.highRecall), pctVal(c.highRecall), ppDelta(b.highRecall, c.highRecall)]] as [string, string, string, string][])
+      : []),
     ["F1", pctVal(b.f1), pctVal(c.f1), ppDelta(b.f1, c.f1)],
     ["Tokens", tok(bt ? bt.in + bt.out : null), tok(ct ? ct.in + ct.out : null), tokDelta(bt ? bt.in + bt.out : null, ct ? ct.in + ct.out : null)],
     ["Tokens / TP", tok(tokensPerTp(b)), tok(tokensPerTp(c)), tokDelta(tokensPerTp(b), tokensPerTp(c))],
