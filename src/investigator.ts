@@ -330,6 +330,10 @@ export async function runInvestigator(opts: RunInvestigatorOpts): Promise<Invest
       return finish("budget-exhausted", { error: "run budget exhausted" });
     }
     rounds = round;
+    const isFinalRound = round === opts.config.max_rounds;
+    const roundUser = isFinalRound
+      ? `${user}\n\nFinal round: do not request more tools. Return the verdicts JSON object now.`
+      : user;
     let r: TextResult;
     try {
       // The per-agent budget is intentionally shared across investigator
@@ -339,7 +343,7 @@ export async function runInvestigator(opts: RunInvestigatorOpts): Promise<Invest
         providerName: opts.providerName,
         provider: opts.provider,
         system: prompt.system,
-        user,
+        user: roundUser,
         keys: opts.keys,
         sessionId: opts.sessionId,
         deadlineAt: opts.deadlineAt,
@@ -376,6 +380,9 @@ export async function runInvestigator(opts: RunInvestigatorOpts): Promise<Invest
     }
     if (reply.toolCalls.length === 0) {
       return finish("error", { error: "investigator requested empty tool_calls" });
+    }
+    if (isFinalRound) {
+      return finish("no-verdicts", { error: "investigator requested tools on final round" });
     }
     const remaining = opts.config.max_tool_calls - toolCalls;
     if (remaining <= 0) {

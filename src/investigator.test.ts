@@ -192,6 +192,19 @@ describe("runInvestigator bounded loop", () => {
     assert.match(prompts[1], /Round 1 tool evidence/);
     assert.match(prompts[1], /1: export function risky/);
     assert.match(prompts[1], /untrusted="true"/);
+    assert.match(prompts[1], /Final round: do not request more tools/);
+  });
+
+  it("does not execute tools requested on the final round", async () => {
+    const result = await runInvestigator({
+      ...baseOpts,
+      config: { ...baseOpts.config, max_rounds: 1 },
+      callText: async () =>
+        response('{"tool_calls":[{"tool":"read_file_range","path":"src/a.ts","start":1,"end":3}]}'),
+    });
+    assert.equal(result.outcome, "no-verdicts");
+    assert.equal(result.toolCalls, 0);
+    assert.match(result.error ?? "", /final round/);
   });
 
   it("returns no verdicts (keep-all) on invalid reply, unknown ids, or exhausted rounds", async () => {
