@@ -333,6 +333,18 @@ describe("summarizeUsage (issue #52)", () => {
     assert.ok(agentsLine.includes("b ?/?"));
   });
 
+  it("appends estimated USD cost when pricing is configured", () => {
+    const { modelsLine } = summarizeUsage([
+      {
+        agent: "a", model: "m",
+        usage: { in: 1000, out: 200 },
+        pricing: { input: 2, output: 10 },
+        seconds: 10, attempts: 1, startedAt: 0, endedAt: 10000,
+      },
+    ]);
+    assert.equal(modelsLine, "m 1.0k/200 20t/s · ≈$0.0040");
+  });
+
   it("shows cache and reasoning breakdowns only when providers report them", () => {
     const { modelsLine, agentsLine } = summarizeUsage([
       {

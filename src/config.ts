@@ -24,6 +24,15 @@ export type AuthConfig = z.infer<typeof AuthConfig>;
 // extra_body, json_mode support, retry/timeout budget). Transport and
 // credential always come from the entry that owns the chain: switching models
 // is the point, switching keys is not.
+// USD per 1M tokens (R6). Optional cache rates default to the input rate.
+export const PricingConfig = z.object({
+  input: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cache_read: z.number().nonnegative().optional(),
+  cache_write: z.number().nonnegative().optional(),
+});
+export type PricingConfig = z.infer<typeof PricingConfig>;
+
 export const FallbackModel = z.union([
   z.string().min(1),
   z.object({
@@ -32,6 +41,7 @@ export const FallbackModel = z.union([
     timeout_s: z.number().int().min(10).max(600).optional(),
     json_mode: z.boolean().optional(),
     extra_body: z.record(z.unknown()).optional(),
+    pricing: PricingConfig.optional(),
   }),
 ]);
 export type FallbackModel = z.infer<typeof FallbackModel>;
@@ -69,6 +79,8 @@ export const ProviderConfig = z.object({
   json_mode: z.boolean().default(true),
   // Extra JSON body fields merged into the request (provider-specific params).
   extra_body: z.record(z.unknown()).default({}),
+  // Optional USD per 1M tokens pricing for cost reporting/budgets (R6).
+  pricing: PricingConfig.optional(),
   // Models tried in order when this one is unavailable or keeps failing
   // (issue #101). Absent = today's behavior: one model, fail after retries.
   fallback_models: z.array(FallbackModel).max(5).optional(),
@@ -91,6 +103,7 @@ export const ProviderConfig = z.object({
     timeout_s: z.number().int().min(10).max(600).optional(),
     json_mode: z.boolean().optional(),
     extra_body: z.record(z.unknown()).optional(),
+    pricing: PricingConfig.optional(),
     fallback_models: z.array(FallbackModel).max(5).optional(),
   })).default({}),
 });
@@ -618,6 +631,9 @@ export const OpenReviewConfig = z.object({
       // Soft warning target in seconds (default 300 = 5 min). Exceeding it
       // logs and adds a sticky note but does not cut the hard deadline.
       latency_target_s: z.number().int().min(30).max(14400).default(300),
+      // USD budget for the whole run (0 disables). Requires provider pricing
+      // to enforce; unpriced calls still run and report cost as unknown.
+      max_cost_usd: z.number().nonnegative().default(0),
       max_context_chars: z.number().int().nonnegative().default(20000),
       context_mode: z.enum(["auto", "full", "off"]).optional(),
       // Legacy alias; when unset, context_mode defaults to auto.

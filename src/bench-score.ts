@@ -3,7 +3,7 @@
  * so the matching rules are unit-tested and a saved run can be re-scored
  * without spending provider budget.
  */
-import { addUsage, formatTokens, uncachedInput, type TokenUsage, type Usage } from "./providers.js";
+import { addUsage, formatTokens, uncachedInput, formatUsd, type TokenUsage, type Usage } from "./providers.js";
 
 export type Severity = "high" | "medium" | "suggestion";
 
@@ -13,18 +13,22 @@ export type CaseUsage = {
   calls: number;
   known: number;
   tokens: TokenUsage | null;
+  /** Known USD cost from configured pricing (R6); absent when no pricing. */
+  costUsd?: number | null;
 };
 
 export function mergeCaseUsage(usages: CaseUsage[]): CaseUsage {
   let calls = 0;
   let known = 0;
   let tokens: Usage = null;
+  let cost: number | null = null;
   for (const u of usages) {
     calls += u.calls;
     known += u.known;
     tokens = addUsage(tokens, u.tokens);
+    if (typeof u.costUsd === "number") cost = (cost ?? 0) + u.costUsd;
   }
-  return { calls, known, tokens };
+  return cost === null ? { calls, known, tokens } : { calls, known, tokens, costUsd: cost };
 }
 
 /** One seeded bug. `lines` are new-file line numbers, inclusive. */
@@ -270,25 +274,30 @@ export function renderReport(scores: CaseScore[], t: Totals, notes: string[] = [
     const n = (v: number | undefined) => formatTokens(v ?? 0);
     const tokPerTp = (tokens: TokenUsage | null, tp: number) =>
       tokens && tp > 0 ? formatTokens(Math.round((tokens.in + tokens.out) / tp)) : "—";
+    const hasCost = usageScores.some((s) => typeof s.usage?.costUsd === "number");
     lines.push(
       "",
       "## Usage (tokens)",
       "",
-      "| case | calls | uncached in | cache read | cache write | out | reasoning | tok/TP |",
-      "|---|---:|---:|---:|---:|---:|---:|---:|"
+      "| case | calls | uncached in | cache read | cache write | out | reasoning | tok/TP |" + (hasCost ? " cost |" : ""),
+      "|---|---:|---:|---:|---:|---:|---:|---:|" + (hasCost ? "---:|" : "")
     );
     for (const s of usageScores) {
       const u = s.usage!;
       const x = u.tokens;
+      const cost = typeof u.costUsd === "number" ? formatUsd(u.costUsd) : "—";
       lines.push(
         `| ${s.id} | ${u.calls} | ${x ? formatTokens(uncachedInput(x)) : "—"} | ${x ? n(x.cacheRead) : "—"} | ` +
-          `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, s.tp)} |`
+          `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, s.tp)} |` +
+          (hasCost ? ` ${cost} |` : "")
       );
     }
     const x = t.usage.tokens;
+    const totalCost = typeof t.usage.costUsd === "number" ? formatUsd(t.usage.costUsd) : "—";
     lines.push(
       `| **Total** | ${t.usage.calls} | ${x ? formatTokens(uncachedInput(x)) : "—"} | ${x ? n(x.cacheRead) : "—"} | ` +
-        `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, t.tp)} |`,
+        `${x ? n(x.cacheWrite) : "—"} | ${x ? formatTokens(x.out) : "—"} | ${x ? n(x.reasoning) : "—"} | ${tokPerTp(x, t.tp)} |` +
+        (hasCost ? ` ${totalCost} |` : ""),
       "",
       `${t.usage.known}/${t.usage.calls} call(s) reported usage` +
         (t.usage.known < t.usage.calls ? "; calls that omitted usage are unknown, not zero." : ".")
@@ -349,6 +358,15 @@ export function compareReport(base: BenchRunSummary, curr: BenchRunSummary): str
     x === null || y === null ? "—" : `${y - x >= 0 ? "+" : ""}${(y - x).toFixed(1)}s`;
   const bt = b.usage.tokens;
   const ct = c.usage.tokens;
+  const usd = (x: number | null | undefined) => (typeof x === "number" ? formatUsd(x) : "—");
+  const usdDelta = (x: number | null | undefined, y: number | null | undefined) =>
+    typeof x !== "number" || typeof y !== "number"
+      ? "—"
+      : Math.abs(y - x) < 1e-12
+        ? "$0"
+        : y - x > 0
+          ? `+${formatUsd(y - x)}`
+          : `-${formatUsd(Math.abs(y - x))}`;
   const rows: [string, string, string, string][] = [
     ["TP", String(b.tp), String(c.tp), intDelta(b.tp, c.tp)],
     ["FP", String(b.fp), String(c.fp), intDelta(b.fp, c.fp)],
@@ -358,6 +376,9 @@ export function compareReport(base: BenchRunSummary, curr: BenchRunSummary): str
     ["F1", pctVal(b.f1), pctVal(c.f1), ppDelta(b.f1, c.f1)],
     ["Tokens", tok(bt ? bt.in + bt.out : null), tok(ct ? ct.in + ct.out : null), tokDelta(bt ? bt.in + bt.out : null, ct ? ct.in + ct.out : null)],
     ["Tokens / TP", tok(tokensPerTp(b)), tok(tokensPerTp(c)), tokDelta(tokensPerTp(b), tokensPerTp(c))],
+    ...(typeof b.usage.costUsd === "number" || typeof c.usage.costUsd === "number"
+      ? ([["Cost (USD)", usd(b.usage.costUsd), usd(c.usage.costUsd), usdDelta(b.usage.costUsd, c.usage.costUsd)]] as [string, string, string, string][])
+      : []),
     ["Calls", String(b.usage.calls), String(c.usage.calls), intDelta(b.usage.calls, c.usage.calls)],
     ["Cache read", tok(bt?.cacheRead ?? 0), tok(ct?.cacheRead ?? 0), tokDelta(bt?.cacheRead ?? 0, ct?.cacheRead ?? 0)],
     ["Cache write", tok(bt?.cacheWrite ?? 0), tok(ct?.cacheWrite ?? 0), tokDelta(bt?.cacheWrite ?? 0, ct?.cacheWrite ?? 0)],

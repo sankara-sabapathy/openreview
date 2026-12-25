@@ -44,6 +44,8 @@ defaults:
   # Independent reviews in flight (1-8, default 2) + soft latency target (default 300s).
   max_parallel_reviews: 2
   latency_target_s: 300
+  # USD run budget (0 disables). Requires pricing on providers/models.
+  # max_cost_usd: 5
   # Cross-file context budget + noise defaults (commented = defaults shown).
   # max_context_chars: 20000
   # context_mode: auto # auto (enclosing-function/hunk excerpts) | full | off
@@ -78,6 +80,7 @@ providers:
     # endpoint_path: /chat/completions # default per protocol (/chat/completions, /v1/messages)
     # json_mode: true # set false ONLY for providers that reject response_format
     # extra_body: { temperature: 0.1 } # extra JSON body fields merged into requests
+    # pricing: { input: 0.07, output: 0.281 } # optional USD per 1M tokens (cost footer + max_cost_usd)
     # Hy4.1 Flash caps output at 65536 tokens, reasoning included. Its only
     # effort settings are none/high; high can spend the whole 64k thinking and
     # return no JSON, so reviews run with reasoning disabled.

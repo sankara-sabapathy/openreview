@@ -28,6 +28,9 @@ import {
   createTokenBudget,
   estimateTokens,
   runAgentWithFallback,
+  costUsd,
+  formatUsd,
+  createCostBudget,
 } from "./providers.js";
 import { parseConfig } from "./config.js";
 import { hasNestedQuantifier } from "./config.js";
@@ -679,6 +682,91 @@ describe("token budgets and output discipline (M4)", () => {
     }));
     assert.equal(calls, 0);
     assert.equal(r.outcome, "budget-exhausted");
+  });
+});
+
+describe("USD pricing and cost budgets (R6)", () => {
+  const cfg = parseConfig({
+    version: 1,
+    providers: {
+      oai: {
+        model: "m", kind: "openai", base_url: "http://127.0.0.1:1/v1", retries: 0,
+        pricing: { input: 1, output: 1 },
+      },
+    },
+    reviews: [{ id: "r", main: { provider: "oai", instructions: "i" } }],
+  });
+  const keys = { anthropicApiKey: "", openaiApiKey: "k", opencodeApiKey: "", opencodeBaseUrl: "", githubToken: "" };
+  const base = {
+    agentName: "a", providerName: "oai", provider: cfg.providers.oai, instructions: "i",
+    diff: "d", ctx: "", lang: "en", keys, maxDiffChars: 1000, sessionId: "s",
+  };
+  const chat = (content: string, usage: any = { prompt_tokens: 10, completion_tokens: 5 }) =>
+    new Response(JSON.stringify({ choices: [{ message: { content } }], usage }));
+  const withFetch = async <T>(impl: (url: any, init: any) => Promise<Response>, fn: () => Promise<T>): Promise<T> => {
+    const real = globalThis.fetch;
+    globalThis.fetch = impl as any;
+    try {
+      return await fn();
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+
+  it("prices uncached input, cache reads/writes, and output per 1M tokens", () => {
+    const u = { in: 1000, out: 200, cacheRead: 400, cacheWrite: 100 };
+    const c = costUsd(u, { input: 2, output: 10, cache_read: 0.5, cache_write: 2 })!;
+    // 500*2 + 400*0.5 + 100*2 + 200*10 = 3400 / 1e6
+    assert.ok(Math.abs(c - 0.0034) < 1e-12);
+    assert.equal(formatUsd(c), "$0.0034");
+    assert.equal(formatUsd(0), "$0");
+    assert.equal(costUsd(null, { input: 2, output: 10 }), null);
+    assert.equal(costUsd(u, undefined), null);
+  });
+
+  it("cost budget skips a call whose estimated input + 1 output token cannot fit", async () => {
+    let calls = 0;
+    const r = await withFetch(async () => {
+      calls++;
+      return chat('{"findings":[]}');
+    }, () => runAgent({ ...base, runCostBudget: createCostBudget(0.000001) }));
+    assert.equal(calls, 0);
+    assert.equal(r.outcome, "budget-exhausted");
+    assert.equal(r.attempts, 0);
+  });
+
+  it("stops before a second call once USD budget is nearly spent", async () => {
+    let calls = 0;
+    const budget = createCostBudget(0.01)!;
+    const first = await withFetch(async () => {
+      calls++;
+      return chat('{"findings":[]}', { prompt_tokens: 8900, completion_tokens: 1000 });
+    }, () => runAgent({ ...base, runCostBudget: budget }));
+    assert.equal(first.outcome, "no-findings");
+    assert.ok(Math.abs(budget.spent - 0.0099) < 1e-12);
+    assert.equal(budget.reserved, 0);
+    const second = await withFetch(async () => {
+      calls++;
+      return chat('{"findings":[]}');
+    }, () => runAgent({ ...base, runCostBudget: budget }));
+    assert.equal(calls, 1);
+    assert.equal(second.outcome, "budget-exhausted");
+  });
+
+  it("remaining USD budget clamps the call's output token ceiling", async () => {
+    let body: any;
+    const budget = createCostBudget(0.01)!;
+    const provider = { ...cfg.providers.oai, pricing: { input: 1, output: 100 } };
+    await withFetch(async (_u, init) => {
+      body = JSON.parse(init.body);
+      return chat('{"findings":[]}', { prompt_tokens: 100, completion_tokens: 5 });
+    }, () => runAgent({ ...base, provider, runCostBudget: budget }));
+    assert.ok(body.max_tokens > 0 && body.max_tokens < 100, `expected USD-clamped max_tokens, got ${body.max_tokens}`);
+    assert.equal(budget.reserved, 0);
+  });
+
+  it("charges unpriced calls nothing but reports null cost", () => {
+    assert.equal(costUsd({ in: 100, out: 10 }, undefined), null);
   });
 });
 
