@@ -110,8 +110,8 @@ runs before agents. It never executes code and never echoes a matched secret.
 
 - **Always:** private keys, AWS access keys, GitHub/Slack tokens, conservative
   hardcoded-credential assignments.
-- **Deep effort only:** SQL template-string interpolation and
-  `rejectUnauthorized: false`.
+- **Deep effort only:** SQL template-string interpolation and TLS verification
+  disabled by setting `rejectUnauthorized` to `false`.
 
 Exact `file:line` findings are passed to agents as `<analyzer_evidence>` (inside
 the normal context budget) and merged into the final review without a model

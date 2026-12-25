@@ -69,6 +69,8 @@ Create `.github/openreview.yml` (OpenCode Go example — swap provider for other
 
 ```yaml
 version: 1
+defaults:
+  max_output_tokens: 64000 # allow the 64k Hy4.1 output cap (default ceiling is 16000)
 providers:
   go:
     protocol: openai-chat

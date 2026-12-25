@@ -74,6 +74,8 @@ Free and preview models are retired without notice. `fallback_models` lists up
 to 5 models to try, in order, on the same `base_url` and key:
 
 ```yaml
+defaults:
+  max_output_tokens: 64000 # raise the per-call ceiling if extra_body asks for 64k
 providers:
   go:
     protocol: openai-chat

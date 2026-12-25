@@ -14,7 +14,7 @@ the review schema supports that key.
 | `lang` | `"en"` | Language passed to reviewer prompts. |
 | `ignore` | `[]` | Path globs skipped when fetching, reviewing, and building context. |
 | `max_diff_chars` | `80000` | Per-agent diff budget; larger diffs are batched or truncated. |
-| `max_diff_batches` | `3` | Maximum sequential diff batches per agent on large PRs (1–20). |
+| `max_diff_batches` | `3` | Maximum sequential diff batches per agent on large PRs (1–20); each batch is bounded by `max_diff_chars`. |
 | `max_context_chars` | `20000` | Context budget per review; `0` means diff only. |
 | `context_mode` | `auto` | Changed-file context: `auto` (enclosing function/hunk excerpts), `full`, or `off`. |
 | `include_full_files` | unset | Legacy alias for `context_mode`: `true` → `full`, `false` → `auto` when `context_mode` is unset. |
