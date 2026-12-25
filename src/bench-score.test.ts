@@ -101,6 +101,30 @@ describe("totals", () => {
     assert.equal(t.recall, 0.5);
     assert.equal(t.f1, 0.5);
     assert.equal(t.cleanCaseFalsePositives, 1);
+    assert.equal(t.highBugs, 2);
+    assert.equal(t.highTp, 1);
+    assert.equal(t.highRecall, 0.5);
+  });
+
+  it("reports high-severity recall separately from medium bugs", () => {
+    const c: BenchCase = {
+      id: "c",
+      language: "ts",
+      description: "",
+      bugs: [
+        bug({ id: "high", severity: "high", lines: [10, 10] }),
+        bug({ id: "medium", severity: "medium", lines: [30, 30] }),
+      ],
+    };
+    const s = scoreCase(c, [f(30, "medium bug", "src/a.ts", "medium")], opts);
+    assert.equal(s.tp, 1);
+    assert.equal(s.highBugs, 1);
+    assert.equal(s.highTp, 0);
+    const t = totals([s]);
+    assert.equal(t.recall, 0.5);
+    assert.equal(t.highRecall, 0);
+    assert.match(renderReport([s], t), /\*\*High-severity recall 0\.0%\*\* \(0\/1\)/);
+    assert.match(compareReport({ label: "b", scores: [s], totals: t }, { label: "c", scores: [s], totals: t }), /\| High-sev recall \| 0\.0% \| 0\.0% \| \+0\.0pp \|/);
   });
 });
 

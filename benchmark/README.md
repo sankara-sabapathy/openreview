@@ -41,6 +41,7 @@ case set.
 ## Published reports
 
 - [2026-12-25 — DeepSeek V4.1 Flash baseline vs Muse Ember escalation](reports/2026-12-25-escalation-ab.md)
+- [Research: Bounded Evidence Investigator](../docs/research/2026-12-25-bounded-evidence-investigator.md)
 
 ## What is measured
 
@@ -94,8 +95,14 @@ treating precision as exact.
 | `pagination-off-by-one` | TS | page slice returns one extra item |
 | `sql-injection` | TS | query param interpolated into SQL |
 | `unawaited-async-check` | TS | async lockout check used without `await` |
+| `cross-file-arg-order` | TS | swapped parameter order breaks an unchanged checkout caller outside the diff |
+| `python-return-shape` | Python | return type changed from tuple to dict breaks an unchanged shipping caller outside the diff |
 | `clean-rename` | TS | none (false-positive control) |
 | `clean-feature` | Python | none (false-positive control) |
+| `clean-cross-file-default` | TS | none (false-positive cross-file refactor control) |
+
+Reports include **high-severity recall** alongside overall precision/recall/F1 so
+severe bug misses cannot hide behind aggregate scores.
 
 ## Add a case
 
