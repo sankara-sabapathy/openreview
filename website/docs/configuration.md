@@ -425,16 +425,18 @@ Per-review `escalation` replaces the defaults object.
 | `high-risk` | risk triage marks the diff high-risk (sensitive paths, large diff) |
 | `low-confidence` | any model finding has confidence below `min_confidence` |
 | `analyzer-findings` | the deterministic analyzers found something in this review |
-| `verification-failed` | the first verifier call failed or returned no usable verdict |
+| `verification-failed` | the first verifier call failed or returned no usable verdict; retries **only** the bounded verifier with the stronger provider (not a second main pass) |
 
 How it runs:
 
-- If the first pass already has model findings, the escalated provider reviews
-  them as a synthesizer (keeps/merges/drops, may add missed issues). With no
-  findings it runs as a plain reviewer. Its findings are re-ground-checked
-  against the review scope and re-passed through suppression.
-- A failed verifier is retried against the same bounded evidence with the
-  escalation provider instead of skipping verification.
+- On `high-risk`, `low-confidence`, or `analyzer-findings`, the main
+  reviewer/synthesizer gets one escalation pass. If the first pass already has
+  model findings, the escalated provider reviews them as a synthesizer
+  (keeps/merges/drops, may add missed issues). With no findings it runs as a
+  plain reviewer. Its findings are re-ground-checked against the review scope
+  and re-passed through suppression.
+- On `verification-failed`, the same bounded verifier evidence is retried with
+  the escalation provider instead of skipping verification.
 - **Budget-aware:** escalation uses the same `max_runtime_s`, token ledgers, and
   `max_cost_usd` as every other call. If it is skipped or fails, the first-pass
   findings are kept (never erased) and the sticky notes the outcome.

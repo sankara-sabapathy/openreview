@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parseConfig, type EscalationConfig } from "./config.js";
 import { assertProviderRefs, type Finding } from "./providers.js";
-import { decideEscalation, mergeEscalation } from "./escalation.js";
+import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
 import type { Synthesis } from "./synthesis.js";
 
 const F = (over: Partial<Finding> = {}): Finding => ({
@@ -74,6 +74,12 @@ describe("escalation decision (R6)", () => {
       analyzerFindings: [],
     });
     assert.equal(ok.escalate, false);
+  });
+
+  it("has a shared predicate for failed-verifier retries", () => {
+    assert.equal(shouldEscalateVerification(cfg), true);
+    assert.equal(shouldEscalateVerification({ ...cfg, triggers: ["high-risk"] }), false);
+    assert.equal(shouldEscalateVerification(undefined), false);
   });
 
   it("escalates analyzer findings when the trigger is enabled", () => {
@@ -149,6 +155,22 @@ describe("escalation config validation (R6)", () => {
     ]);
     assert.equal(cfg.defaults.escalation?.min_confidence, 0.7);
     assert.doesNotThrow(() => assertProviderRefs(cfg));
+  });
+
+  it("validates defaults.escalation even when every review overrides it", () => {
+    const cfg = parseConfig({
+      version: 1,
+      defaults: { escalation: { to: "opencode.missing" } },
+      providers: {
+        opencode: { model: "hy4-flash", models: { pro: { model: "strong-model" } } },
+      },
+      reviews: [{
+        id: "r",
+        escalation: { to: "opencode.pro" },
+        main: { provider: "opencode", instructions: "review" },
+      }],
+    });
+    assert.throws(() => assertProviderRefs(cfg), /Unknown model entry 'missing'/);
   });
 
   it("rejects unknown trigger names", () => {

@@ -46,7 +46,7 @@ import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./an
 import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
-import { decideEscalation, mergeEscalation } from "./escalation.js";
+import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
 
 const CONFIG_CANDIDATES = [
   ".github/openreview.yml",
@@ -1672,12 +1672,17 @@ export async function run(): Promise<void> {
       // produced findings; deterministic triggers decide whether one stronger
       // main reviewer/synthesizer pass is worth its cost. Budgets/deadline are
       // the same shared ledgers, so escalation cannot overspend or overrun.
+      const noise = resolveNoise({
+        profile: review.profile ?? config.defaults.profile,
+        min_confidence: review.min_confidence ?? config.defaults.min_confidence,
+        max_findings: review.max_findings ?? config.defaults.max_findings,
+      });
       if (escalationCfg && escalationProvider) {
         const currentAnalyzer = findings.filter((f) => f.agent === "analyzer");
         const decision = decideEscalation(escalationCfg, {
           risk: effortPlan.risk,
           findings,
-          analyzerFindings: currentAnalyzer,
+          analyzerFindings: applyNoiseControls(currentAnalyzer, noise).visible,
         });
         if (decision.escalate) {
           const modelFindings = findings.filter((f) => f.agent !== "analyzer");
@@ -1802,11 +1807,6 @@ export async function run(): Promise<void> {
         findings = esc.findings;
       }
       // Noise controls (issue #21): confidence floor + cap, then verdict on survivors.
-      const noise = resolveNoise({
-        profile: review.profile ?? config.defaults.profile,
-        min_confidence: review.min_confidence ?? config.defaults.min_confidence,
-        max_findings: review.max_findings ?? config.defaults.max_findings,
-      });
       const preNoise = findings.length;
       findings = applyNoiseControls(findings, noise).visible;
       if (findings.length < preNoise) {
@@ -1932,11 +1932,7 @@ export async function run(): Promise<void> {
             }
             // R6 escalation on failed verification: retry the same bounded
             // verifier evidence with the stronger provider, within budget.
-            if (
-              verificationFailed &&
-              escalationCfg?.triggers.includes("verification-failed") &&
-              escalationProvider
-            ) {
+            if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
               logWarning(
                 `Review ${review.id}: first verifier failed; retrying with escalation provider ${escalationCfg.to}`
               );

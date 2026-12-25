@@ -49,6 +49,8 @@ export type FallbackModel = z.infer<typeof FallbackModel>;
 // Opt-in model escalation router (R6). `to` names the stronger provider
 // (plain or dotted, e.g. `opencode.pro`); deterministic triggers decide when
 // a cheap first pass is worth re-checking with it within the run budget.
+// `verification-failed` retries only the bounded verifier call; the other
+// triggers run one escalated main reviewer/synthesizer pass.
 export const EscalationTrigger = z.enum([
   "high-risk",
   "low-confidence",

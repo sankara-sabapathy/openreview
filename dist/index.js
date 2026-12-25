@@ -44523,6 +44523,8 @@ const FallbackModel = unionType([
 // Opt-in model escalation router (R6). `to` names the stronger provider
 // (plain or dotted, e.g. `opencode.pro`); deterministic triggers decide when
 // a cheap first pass is worth re-checking with it within the run budget.
+// `verification-failed` retries only the bounded verifier call; the other
+// triggers run one escalated main reviewer/synthesizer pass.
 const EscalationTrigger = enumType([
     "high-risk",
     "low-confidence",
@@ -46208,10 +46210,11 @@ function assertProviderRefs(config) {
             return;
         resolveDottedProvider(config.providers, ref);
     };
+    checkRef(config.defaults.escalation?.to);
     for (const r of config.reviews) {
         for (const a of [r.main, ...r.subagents])
             checkRef(a.provider);
-        checkRef((r.escalation ?? config.defaults.escalation)?.to);
+        checkRef(r.escalation?.to);
     }
 }
 function resolveProvider(provider, keys, env, sessionId) {
@@ -49424,7 +49427,7 @@ function reviewSignature(review, defaults) {
         review.context_mode ?? defaults.context_mode ?? null,
         review.max_context_chars ?? defaults.max_context_chars ?? null,
         review.effort ?? defaults.effort ?? null,
-        review.escalation ?? null,
+        review.escalation ?? defaults.escalation ?? null,
         review.suppress ?? null,
         review.incremental,
     ]);
@@ -49862,6 +49865,12 @@ function applyVerifierVerdicts(findings, targets, verdicts) {
 ;// CONCATENATED MODULE: ./dist-src/escalation.js
 
 
+/** Whether a failed verifier should be retried with the escalation provider.
+ * `verification-failed` only escalates the bounded verifier retry; the main
+ * reviewer/synthesizer pass is escalated by the other triggers. */
+function shouldEscalateVerification(cfg) {
+    return cfg?.triggers.includes("verification-failed") === true;
+}
 /** Decide whether the first-pass review should escalate. Pure and deterministic:
  * every trigger is evidence from the review itself, never a model opinion. */
 function decideEscalation(cfg, input) {
@@ -51298,12 +51307,17 @@ async function run() {
             // produced findings; deterministic triggers decide whether one stronger
             // main reviewer/synthesizer pass is worth its cost. Budgets/deadline are
             // the same shared ledgers, so escalation cannot overspend or overrun.
+            const noise = resolveNoise({
+                profile: review.profile ?? config.defaults.profile,
+                min_confidence: review.min_confidence ?? config.defaults.min_confidence,
+                max_findings: review.max_findings ?? config.defaults.max_findings,
+            });
             if (escalationCfg && escalationProvider) {
                 const currentAnalyzer = findings.filter((f) => f.agent === "analyzer");
                 const decision = decideEscalation(escalationCfg, {
                     risk: effortPlan.risk,
                     findings,
-                    analyzerFindings: currentAnalyzer,
+                    analyzerFindings: applyNoiseControls(currentAnalyzer, noise).visible,
                 });
                 if (decision.escalate) {
                     const modelFindings = findings.filter((f) => f.agent !== "analyzer");
@@ -51406,11 +51420,6 @@ async function run() {
                 findings = esc.findings;
             }
             // Noise controls (issue #21): confidence floor + cap, then verdict on survivors.
-            const noise = resolveNoise({
-                profile: review.profile ?? config.defaults.profile,
-                min_confidence: review.min_confidence ?? config.defaults.min_confidence,
-                max_findings: review.max_findings ?? config.defaults.max_findings,
-            });
             const preNoise = findings.length;
             findings = applyNoiseControls(findings, noise).visible;
             if (findings.length < preNoise) {
@@ -51521,9 +51530,7 @@ async function run() {
                         }
                         // R6 escalation on failed verification: retry the same bounded
                         // verifier evidence with the stronger provider, within budget.
-                        if (verificationFailed &&
-                            escalationCfg?.triggers.includes("verification-failed") &&
-                            escalationProvider) {
+                        if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
                             logWarning(`Review ${review.id}: first verifier failed; retrying with escalation provider ${escalationCfg.to}`);
                             try {
                                 const r2 = await runTextAgentWithFallback({

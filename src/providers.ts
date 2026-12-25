@@ -737,9 +737,10 @@ export function assertProviderRefs(config: OpenReviewConfig): void {
     if (!ref.includes(".")) return;
     resolveDottedProvider(config.providers, ref);
   };
+  checkRef(config.defaults.escalation?.to);
   for (const r of config.reviews) {
     for (const a of [r.main, ...r.subagents]) checkRef(a.provider);
-    checkRef((r.escalation ?? config.defaults.escalation)?.to);
+    checkRef(r.escalation?.to);
   }
 }
 

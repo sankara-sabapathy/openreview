@@ -20,11 +20,18 @@ export type EscalationDecision = {
 export type EscalationInput = {
   risk: Risk;
   findings: Finding[];
-  /** Current deterministic analyzer findings (post-suppression/noise). */
+  /** Current deterministic analyzer findings considered for the trigger. */
   analyzerFindings: Finding[];
   /** True when the configured verifier failed to produce a usable verdict. */
   verificationFailed?: boolean;
 };
+
+/** Whether a failed verifier should be retried with the escalation provider.
+ * `verification-failed` only escalates the bounded verifier retry; the main
+ * reviewer/synthesizer pass is escalated by the other triggers. */
+export function shouldEscalateVerification(cfg: EscalationConfig | undefined): boolean {
+  return cfg?.triggers.includes("verification-failed") === true;
+}
 
 /** Decide whether the first-pass review should escalate. Pure and deterministic:
  * every trigger is evidence from the review itself, never a model opinion. */

@@ -42,7 +42,7 @@ defaults:
   # when deterministic triggers fire, within the same budgets.
   # escalation:
   #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
-  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired
+  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired; verification-failed retries the verifier
   #   min_confidence: 0.7 # escalate when any model finding is below this confidence
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.

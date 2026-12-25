@@ -164,7 +164,7 @@
     "escalation": {
       "type": "object",
       "required": ["to"],
-      "description": "Opt-in model escalation router. Run the cheap configured agents first, then escalate the main reviewer/synthesizer (and a failed verifier retry) to the provider named by `to` when deterministic triggers fire, within the same budgets.",
+      "description": "Opt-in model escalation router. Run the cheap configured agents first, then escalate the main reviewer/synthesizer to provider `to` on high-risk / low-confidence / analyzer-findings triggers; verification-failed retries a failed verifier call with `to`. All calls share the same budgets.",
       "properties": {
         "to": { "type": "string", "minLength": 1, "description": "Stronger provider ref (plain name or dotted models override, e.g. opencode.pro)." },
         "triggers": {

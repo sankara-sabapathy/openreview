@@ -45,7 +45,7 @@ import { analyzeDiff, renderAnalyzerEvidence, mergeAnalyzerFindings } from "./an
 import { collectFindingEvidence } from "./tools.js";
 import { buildRepoMap } from "./repomap.js";
 import { selectVerificationTargets, buildVerifierPrompt, parseVerifierVerdicts, applyVerifierVerdicts } from "./verify.js";
-import { decideEscalation, mergeEscalation } from "./escalation.js";
+import { decideEscalation, mergeEscalation, shouldEscalateVerification } from "./escalation.js";
 import {
   parseCase, scoreCase, totals, renderReport, compareReport, DEFAULT_SCORE_OPTIONS,
   type BenchCase, type CaseScore, type ScoreOptions, type Severity, type CaseUsage,
@@ -271,12 +271,17 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
     const escalationCfg = review.escalation ?? config.defaults.escalation;
     const escalationProvider = escalationCfg ? providerByRef(escalationCfg.to) : undefined;
     const escalationRecords: AgentRecord[] = [];
+    const noise = resolveNoise({
+      profile: review.profile ?? config.defaults.profile,
+      min_confidence: review.min_confidence ?? config.defaults.min_confidence,
+      max_findings: review.max_findings ?? config.defaults.max_findings,
+    });
     if (escalationCfg && escalationProvider) {
       const currentAnalyzer = fs.filter((f) => f.agent === "analyzer");
       const decision = decideEscalation(escalationCfg, {
         risk: effortPlan.risk,
         findings: fs,
-        analyzerFindings: currentAnalyzer,
+        analyzerFindings: applyNoiseControls(currentAnalyzer, noise).visible,
       });
       if (decision.escalate) {
         const modelFindings = fs.filter((f) => f.agent !== "analyzer");
@@ -335,11 +340,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         }
       }
     }
-    fs = applyNoiseControls(fs, resolveNoise({
-      profile: review.profile ?? config.defaults.profile,
-      min_confidence: review.min_confidence ?? config.defaults.min_confidence,
-      max_findings: review.max_findings ?? config.defaults.max_findings,
-    })).visible;
+    fs = applyNoiseControls(fs, noise).visible;
     // Same bounded verification as production (auto = deep effort only).
     const verifyMode = config.defaults.verify ?? "auto";
     const maxVerify = config.defaults.max_verify_findings ?? 5;
@@ -406,11 +407,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
           // Fail-safe: keep every finding when verification fails.
           verificationFailed = true;
         }
-        if (
-          verificationFailed &&
-          escalationCfg?.triggers.includes("verification-failed") &&
-          escalationProvider
-        ) {
+        if (verificationFailed && escalationCfg && shouldEscalateVerification(escalationCfg) && escalationProvider) {
           try {
             const r2 = await runTextAgentWithFallback({
               ...verifierOpts,

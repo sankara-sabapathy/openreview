@@ -29,7 +29,7 @@ defaults:
   # second pass when deterministic triggers fire, within the same budgets.
   # escalation:
   #   to: opencode # stronger provider ref (plain or dotted, e.g. opencode.pro)
-  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired
+  #   triggers: [high-risk, low-confidence, verification-failed] # add analyzer-findings if desired; verification-failed retries the verifier
   #   min_confidence: 0.7 # escalate when any model finding is below this confidence
   max_concurrency: 4 # agents in flight per review (1-32)
   max_parallel_reviews: 2 # independent reviews in flight concurrently (1-8)
