@@ -48032,6 +48032,48 @@ function withBrandHeader(section) {
 function freshAppendBody(section) {
     return [STICKY_MARKER, withBrandHeader(section), `\n${REREVIEW_LINE}`].join("\n");
 }
+/** Map configured severity to a review-friendly priority badge. Unknown or
+ * missing severity stays neutral instead of inventing a P-level. */
+function findingPriority(severity) {
+    switch ((severity ?? "").trim().toLowerCase()) {
+        case "high":
+            return { level: "P1", emoji: "🔴", label: "high" };
+        case "medium":
+            return { level: "P2", emoji: "🟠", label: "medium" };
+        case "suggestion":
+            return { level: "P3", emoji: "🔵", label: "suggestion" };
+        default:
+            return { level: "P?", emoji: "⚪", label: severity?.trim() || "unknown" };
+    }
+}
+/** Inline/tabular badge: `🟠 P2 (medium)`. */
+function findingSeverityLabel(severity) {
+    const p = findingPriority(severity);
+    return `${p.emoji} ${p.level} (${p.label})`;
+}
+/** Bold badge for inline review comments: `🟠 **P2 · medium**`. */
+function findingBadge(severity) {
+    const p = findingPriority(severity);
+    return `${p.emoji} **${p.level} · ${p.label}**`;
+}
+function verdictIcon(verdict) {
+    switch (verdict.trim().toLowerCase()) {
+        case "approve":
+        case "approved":
+            return "✅";
+        case "request_changes":
+        case "request changes":
+            return "🛑";
+        case "comment":
+            return "💬";
+        default:
+            return "🔎";
+    }
+}
+function verdictHeading(verdict, status) {
+    const title = verdictTitle(verdict, status);
+    return status === "error" ? `❌ ${title}` : `${verdictIcon(verdict)} ${title}`;
+}
 /** Table-cell safe: one line, pipes escaped. */
 const cell = (s, n) => s.replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, n);
 /** Character budget for all reviews' summary/walkthrough/dismissed blocks
@@ -48051,7 +48093,7 @@ function renderSynthesis(rows) {
         const r = withData[i];
         const block = [];
         if (r.synthesis?.summary) {
-            block.push(`**Summary${label(r)}**`, "", r.synthesis.summary.replace(/\s+/g, " ").slice(0, 1200), "");
+            block.push(`📝 **Summary${label(r)}**`, "", r.synthesis.summary.replace(/\s+/g, " ").slice(0, 1200), "");
         }
         const walk = r.synthesis?.walkthrough ?? [];
         if (walk.length > 0) {
@@ -48067,10 +48109,10 @@ function renderSynthesis(rows) {
         const dis = r.dismissed ?? [];
         if (dis.length > 0) {
             const shown = dis.slice(0, 15);
-            block.push(`<details><summary>🧹 ${dis.length} finding(s) dismissed by the synthesizer${label(r)}</summary>`, "", "| Severity | File | Reported by | Why dismissed |", "|---|---|---|---|");
+            block.push(`<details><summary>🧹 ${dis.length} finding(s) dismissed by the synthesizer${label(r)}</summary>`, "", "| Priority | File | Reported by | Why dismissed |", "|---|---|---|---|");
             for (const d of shown) {
                 const loc = d.line ? `${d.file}:${d.line}` : d.file;
-                block.push(`| ${d.severity} | \`${cell(loc, 160)}\` | ${cell(d.agent, 80)} | ${cell(d.reason, 240)} |`);
+                block.push(`| ${findingSeverityLabel(d.severity)} | \`${cell(loc, 160)}\` | ${cell(d.agent, 80)} | ${cell(d.reason, 240)} |`);
             }
             if (dis.length > shown.length)
                 block.push("", `… and ${dis.length - shown.length} more.`);
@@ -48104,8 +48146,10 @@ function renderRunBody(opts) {
         lines.push(`> ⚠️ **Partial review** — ${failed.map((i) => `\`${i}\``).join(", ")} produced no usable result and did not vote.`);
         lines.push("");
     }
-    for (const r of opts.perReview)
-        lines.push(`- \`${r.id}\`: **${r.counted === false ? "not reviewed" : r.verdict}** (${r.count} findings)`);
+    for (const r of opts.perReview) {
+        const icon = r.counted === false ? "⚠️" : verdictIcon(r.verdict);
+        lines.push(`- \`${r.id}\`: ${icon} **${r.counted === false ? "not reviewed" : r.verdict}** (${r.count} finding${r.count === 1 ? "" : "s"})`);
+    }
     lines.push("");
     lines.push(...renderSynthesis(opts.perReview));
     if (status === "error") {
@@ -48114,11 +48158,11 @@ function renderRunBody(opts) {
     }
     if (findings.length === 0) {
         lines.push(status === "ok"
-            ? "No actionable findings. Nice work."
-            : "No findings were produced (the run did not complete cleanly).");
+            ? "🎉 No actionable findings. Nice work!"
+            : "⚠️ No findings were produced (the run did not complete cleanly).");
     }
     else {
-        lines.push("| Severity | File | Finding | Agent |");
+        lines.push("| Priority | File | Finding | Agent |");
         lines.push("|---|---|---|---|");
         for (const f of findings.slice(0, 50)) {
             // Every cell is model-controlled text: escape pipes everywhere and
@@ -48127,7 +48171,7 @@ function renderRunBody(opts) {
             const loc = (f.line ? `${f.file}:${f.line}` : f.file).replace(/\|/g, "\\|").replace(/`/g, "'");
             const one = f.comment.replace(/\n+/g, " ").replace(/\|/g, "\\|").slice(0, 220);
             const by = `${f.agent}/${f.provider}/${f.model}`.replace(/\|/g, "\\|");
-            lines.push(`| ${f.severity} | \`${loc}\` | ${one} | ${by} |`);
+            lines.push(`| ${findingSeverityLabel(f.severity)} | \`${loc}\` | ${one} | ${by} |`);
         }
         if (findings.length > 50)
             lines.push(`\n… and ${findings.length - 50} more (see inline comments).`);
@@ -48188,12 +48232,13 @@ function renderSuggestedFixes(findings) {
     const shown = withFix.slice(0, SUGGESTED_FIXES_SHOWN);
     const lines = [
         "",
-        `<details><summary>Suggested fixes (${withFix.length})</summary>`,
+        `<details><summary>🛠️ Suggested fixes (${withFix.length})</summary>`,
         "",
     ];
     for (const f of shown) {
         const loc = f.line ? `${f.file}:${f.line}` : f.file;
-        lines.push(`**\`${loc}\`** — ${f.comment.replace(/\s+/g, " ").slice(0, 160)}`, "");
+        const badge = f.severity ? `${findingBadge(f.severity)} · ` : "";
+        lines.push(`${badge}**\`${loc}\`** — ${f.comment.replace(/\s+/g, " ").slice(0, 160)}`, "");
         lines.push(`\`\`\`${suggestLang(f.file)}`, sanitizeSuggestion(f.suggestion), "```", "");
     }
     if (withFix.length > shown.length)
@@ -48305,7 +48350,7 @@ function renderStickyBody(opts) {
     // Fail loud: a run where nothing was reviewed must never read as a pass
     // (issue #46). "APPROVE / No actionable findings. Nice work." was printed for
     // runs where every agent had errored.
-    lines.push(brandedHeading(2, `OpenReview AI — ${verdictTitle(opts.verdict, status)}`));
+    lines.push(brandedHeading(2, `OpenReview AI — ${verdictHeading(opts.verdict, status)}`));
     lines.push(...renderRunBody(opts));
     if (opts.runUrl)
         lines.push(`\n<sub>Run: ${opts.runUrl}</sub>`);
@@ -48324,7 +48369,7 @@ function renderAppendSection(opts) {
     const short = opts.headSha.slice(0, 7);
     const runLink = opts.runUrl ? ` ([run](${opts.runUrl}))` : "";
     const lines = [
-        `### \`${short}\` — ${verdictTitle(opts.verdict, status)}${runLink}`,
+        `### \`${short}\` — ${verdictHeading(opts.verdict, status)}${runLink}`,
         ...renderRunBody(opts),
     ];
     for (const e of opts.extras ?? [])
@@ -48442,7 +48487,12 @@ validLines) {
                 dropped++;
                 continue;
             }
-            fileLevel.push({ file: f.file, comment: f.comment, ...(f.suggestion ? { suggestion: f.suggestion } : {}) });
+            fileLevel.push({
+                file: f.file,
+                ...(f.severity ? { severity: f.severity } : {}),
+                comment: f.comment,
+                ...(f.suggestion ? { suggestion: f.suggestion } : {}),
+            });
             continue;
         }
         const ranges = validLines.get(f.file);
@@ -48450,11 +48500,16 @@ validLines) {
             dropped++;
             continue;
         }
+        // Codex-style priority badge (P1/P2/P3) on every inline finding, then the
+        // finding body, optional one-click fix, and a light feedback prompt.
+        const parts = [`${findingBadge(f.severity)}\n\n${f.comment}`];
         // One-click fix (issue #22): a ```suggestion block on a valid diff
         // position renders as an appliable suggestion in the GitHub UI.
-        const body = f.suggestion && f.suggestion.trim()
-            ? `${f.comment}\n\n\`\`\`suggestion\n${sanitizeSuggestion(f.suggestion)}\n\`\`\``
-            : f.comment;
+        if (f.suggestion && f.suggestion.trim()) {
+            parts.push(`\`\`\`suggestion\n${sanitizeSuggestion(f.suggestion)}\n\`\`\``);
+        }
+        parts.push("<sub>Useful? React with 👍 / 👎.</sub>");
+        const body = parts.join("\n\n");
         if (comments.length < 20)
             comments.push({ path: f.file, line: f.line, body });
         else
@@ -48462,10 +48517,16 @@ validLines) {
     }
     // File-level (line-less) findings used to be silently discarded by the
     // `.filter(line > 0)`; they now ride in the review body (issue #53).
-    let body = `**${BRAND_MARK} OpenReview AI:** ${verdict} (${findings.length} findings)`;
+    const count = `${findings.length} finding${findings.length === 1 ? "" : "s"}`;
+    let body = `**${BRAND_MARK} OpenReview AI:** ${verdictIcon(verdict)} ${verdict} (${count})`;
     if (fileLevel.length > 0) {
         const shown = fileLevel.slice(0, 10);
-        body += "\n\n**File-level notes:**\n" + shown.map((f) => `- \`${f.file}\`: ${f.comment}`).join("\n");
+        body +=
+            "\n\n**File-level notes:**\n" +
+                shown.map((f) => {
+                    const badge = f.severity ? `${findingBadge(f.severity)} · ` : "";
+                    return `- ${badge}\`${f.file}\`: ${f.comment}`;
+                }).join("\n");
         if (fileLevel.length > shown.length)
             body += `\n… and ${fileLevel.length - shown.length} more (see sticky comment).`;
         // Suggestions without a diff position cannot apply; show them fenced.
