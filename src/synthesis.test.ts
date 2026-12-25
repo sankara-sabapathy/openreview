@@ -456,12 +456,12 @@ describe("sticky synthesis rendering", () => {
 
   it("renders summary, walkthrough and dismissed findings with cells escaped", () => {
     const out = renderSynthesis([row]).join("\n");
-    assert.match(out, /\*\*Summary\*\*/);
+    assert.match(out, /📝 \*\*Summary\*\*/);
     assert.match(out, /Adds a \| cache\./);
     assert.match(out, /Walkthrough \(1 file\)/);
     assert.match(out, /\| `a\.ts` \| new \\\| cache \|/);
     assert.match(out, /1 finding\(s\) dismissed by the synthesizer/);
-    assert.match(out, /\| medium \| `b\.ts:2` \| corr \| handled \\\| upstream \|/);
+    assert.match(out, /\| 🟠 P2 \(medium\) \| `b\.ts:2` \| corr \| handled \\\| upstream \|/);
   });
 
   it("names the review only when several are shown, and renders nothing without data", () => {

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { renderStickyBody, upsertStickyComment, createInlineReview, renderAppendSection, appendToSticky, appendStickySection, STICKY_MARKER, STICKY_LIMIT, renderStickyState, parseStickyState, STICKY_STATE_COMMENT_CAP, STICKY_STATE_FINDINGS_CAP, renderSuggestedFixes, sanitizeSuggestion, sanitizeErrorDetail, SUGGESTED_FIXES_SHOWN } from "./github.js";
+import { renderStickyBody, upsertStickyComment, createInlineReview, renderAppendSection, appendToSticky, appendStickySection, STICKY_MARKER, STICKY_LIMIT, renderStickyState, parseStickyState, STICKY_STATE_COMMENT_CAP, STICKY_STATE_FINDINGS_CAP, renderSuggestedFixes, sanitizeSuggestion, sanitizeErrorDetail, SUGGESTED_FIXES_SHOWN, findingPriority, findingSeverityLabel, findingBadge } from "./github.js";
 import { countsAsReview, type AgentOutcome } from "./providers.js";
 
 const base = { findings: [], runUrl: "https://example.test/run/1" };
@@ -121,7 +121,7 @@ describe("comment header layout", () => {
     });
     const lines = body.split("\n");
     assert.equal(lines[0], STICKY_MARKER, "sticky marker must stay on the first line");
-    assert.equal(lines[1], "## 🤖 OpenReview AI — COMMENT");
+    assert.equal(lines[1], "## 🤖 OpenReview AI — 💬 COMMENT");
     assert.equal(lines[2], "", "exactly one blank line between header and body");
     assert.ok(lines[3] && lines[3].length > 0, "body must start after the separator");
     noRemoteImage(body);
@@ -162,12 +162,70 @@ describe("comment header layout", () => {
       ranges
     );
     const lines = review.body.split("\n");
-    assert.equal(lines[0], "**🤖 OpenReview AI:** comment (1 findings)");
+    assert.equal(lines[0], "**🤖 OpenReview AI:** 💬 comment (1 finding)");
     assert.equal(lines[1], "");
     assert.equal(lines[2], "**File-level notes:**");
     assert.equal(lines[3], "- `src/a.ts`: file-level note");
     noRemoteImage(review.body);
     assert.doesNotMatch(review.body, /align="left"/);
+  });
+});
+
+describe("finding priority badges and emoji polish", () => {
+  it("maps severities to Codex-style P-levels with a neutral fallback", () => {
+    assert.deepEqual(findingPriority("high"), { level: "P1", emoji: "🔴", label: "high" });
+    assert.deepEqual(findingPriority("medium"), { level: "P2", emoji: "🟠", label: "medium" });
+    assert.deepEqual(findingPriority("suggestion"), { level: "P3", emoji: "🔵", label: "suggestion" });
+    assert.deepEqual(findingPriority(undefined), { level: "P?", emoji: "⚪", label: "unknown" });
+    assert.equal(findingSeverityLabel("medium"), "🟠 P2 (medium)");
+    assert.equal(findingBadge("suggestion"), "🔵 **P3 · suggestion**");
+  });
+
+  it("inline comments lead with priority/severity, keep suggestions, and invite reactions", async () => {
+    const ranges = new Map([["src/a.ts", [{ start: 1, end: 100 }]]]);
+    let review: any;
+    const octokit = {
+      rest: { pulls: { createReview: async (p: any) => { review = p; } } },
+    } as any;
+    await createInlineReview(
+      octokit, "o", "r", 1, "sha", "comment",
+      [
+        { file: "src/a.ts", line: 10, severity: "high", comment: "Null deref.", suggestion: "if (x) foo();" },
+        { file: "src/a.ts", line: 20, severity: "medium", comment: "Budget leak." },
+        { file: "src/a.ts", line: 30, severity: "suggestion", comment: "Add a test." },
+        { file: "src/a.ts", severity: "medium", comment: "File-level budget note." },
+      ],
+      ranges
+    );
+    const [high, medium, suggestion] = review.comments.map((c: any) => c.body);
+    assert.match(high, /^🔴 \*\*P1 · high\*\*\n\nNull deref\./);
+    assert.match(high, /```suggestion\nif \(x\) foo\(\);\n```/);
+    assert.match(high, /<sub>Useful\? React with 👍 \/ 👎\.<\/sub>$/);
+    assert.match(medium, /^🟠 \*\*P2 · medium\*\*/);
+    assert.match(medium, /<sub>Useful\? React with 👍 \/ 👎\.<\/sub>$/);
+    assert.match(suggestion, /^🔵 \*\*P3 · suggestion\*\*/);
+    assert.match(review.body, /\*\*🤖 OpenReview AI:\*\* 💬 comment \(4 findings\)/);
+    assert.match(review.body, /- 🟠 \*\*P2 · medium\*\* · `src\/a\.ts`: File-level budget note\./);
+  });
+
+  it("sticky rows, tables, and headers use tasteful emoji and P-levels", () => {
+    const body = renderStickyBody({
+      verdict: "request_changes",
+      status: "ok",
+      perReview: [
+        { id: "r", verdict: "request_changes", count: 1, counted: true },
+        { id: "s", verdict: "approve", count: 0, counted: true },
+      ],
+      findings: [{
+        file: "src/a.ts", line: 4, severity: "medium", category: "bug",
+        comment: "Budget leak.", agent: "main", provider: "p", model: "m",
+      }],
+    });
+    assert.match(body, /^## 🤖 OpenReview AI — 🛑 REQUEST CHANGES$/m);
+    assert.match(body, /- `r`: 🛑 \*\*request_changes\*\* \(1 finding\)/);
+    assert.match(body, /- `s`: ✅ \*\*approve\*\* \(0 findings\)/);
+    assert.match(body, /^\| Priority \| File \| Finding \| Agent \|$/m);
+    assert.match(body, /\| 🟠 P2 \(medium\) \| `src\/a\.ts:4` \| Budget leak\. \| main\/p\/m \|/);
   });
 });
 
@@ -354,8 +412,8 @@ describe("append mode (issue #69)", () => {
 
   it("sections are headed by short SHA, verdict and run link", () => {
     const s = renderAppendSection(sectionOpts);
-    assert.match(s, /### `abc1234` — COMMENT \(\[run\]\(https:\/\/example\.test\/run\/9\)\)/);
-    assert.match(s, /`r`: \*\*comment\*\* \(1 findings\)/);
+    assert.match(s, /### `abc1234` — 💬 COMMENT \(\[run\]\(https:\/\/example\.test\/run\/9\)\)/);
+    assert.match(s, /`r`: 💬 \*\*comment\*\* \(1 finding\)/);
     assert.match(s, /Models: m 1\/2/);
     assert.ok(!s.includes(STICKY_MARKER), "marker must appear once, at the top");
   });
@@ -363,7 +421,7 @@ describe("append mode (issue #69)", () => {
   it("update bodies and sections share the same content core", () => {
     const body = renderStickyBody({ ...sectionOpts });
     const section = renderAppendSection(sectionOpts);
-    for (const needle of ["`r`: **comment** (1 findings)", "| high | `a.ts:2` | x | m/p/mm |"]) {
+    for (const needle of ["`r`: 💬 **comment** (1 finding)", "| 🔴 P1 (high) | `a.ts:2` | x | m/p/mm |"]) {
       assert.ok(body.includes(needle) && section.includes(needle), `missing: ${needle}`);
     }
   });
