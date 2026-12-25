@@ -126,6 +126,16 @@ reviews:
     max_context_chars: 20000   # per-review budget override
 ```
 
+### Optional compact repo map
+
+`defaults.repo_map_chars` (default `0`, off; try `1500`) adds a bounded
+`<repo_map>` evidence block: top-level symbols per file, ranked by symbol
+references from the changed files plus same-directory proximity. The scan is
+capped (150 files / 300KB / 8KB per file), realpath-contained, and has no
+parser or process dependency. It is experimental until benchmarked; the
+graphify/codegraph spike (#25/#132) can replace or improve it behind the same
+evidence seam.
+
 ## Effort routing and specialist scopes
 
 `effort` defaults to `auto`: a deterministic triage (no model call) looks at the

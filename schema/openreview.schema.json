@@ -32,6 +32,7 @@
         "latency_target_s": { "type": "integer", "minimum": 30, "maximum": 14400, "description": "Soft wall-clock target in seconds (default 300); exceeding it logs + notes but does not override max_runtime_s." },
         "max_cost_usd": { "type": "number", "minimum": 0, "description": "USD budget for the whole run (0 disables). Requires provider pricing to enforce." },
         "memory_file": { "type": "string", "default": ".github/openreview-memory.yml", "description": "Optional repo memory file containing reviewed suppression regexes (only suppress entries are read; empty string disables)." },
+        "repo_map_chars": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional compact repo-map context budget in chars (0 disables; bounded scan, ranked by references from changed files)." },
         "max_context_chars": { "type": "integer", "minimum": 0 },
         "effort": { "enum": ["auto", "frugal", "standard", "deep"], "default": "auto", "description": "Deterministic effort routing: auto triages risk from paths/diff size; frugal = main-only, standard = configured agents, deep = all agents + extended analyzer rules." },
         "analyzers": { "type": "boolean", "default": true, "description": "Run built-in deterministic analyzer rules (secrets/pattern scan) and merge exact findings into the review." },

@@ -45145,6 +45145,9 @@ const OpenReviewConfig = objectType({
         // Optional repo memory file with reviewed suppression regexes (R4).
         // Empty string disables. Only `suppress` entries are read.
         memory_file: stringType().default(".github/openreview-memory.yml"),
+        // Optional compact repo-map evidence in context (R5): max chars, 0 = off.
+        // Bounded scan/ranking by references from changed files; experimental.
+        repo_map_chars: numberType().int().nonnegative().default(0),
         max_context_chars: numberType().int().nonnegative().default(20000),
         context_mode: enumType(["auto", "full", "off"]).optional(),
         // Legacy alias; when unset, context_mode defaults to auto.
@@ -49627,6 +49630,97 @@ function collectFindingEvidence(root, repoFiles, finding, id, caps = {}) {
     };
 }
 
+;// CONCATENATED MODULE: ./dist-src/repomap.js
+/**
+ * Compact repo-map context (R5 slice): scans a bounded set of repository files,
+ * extracts top-level symbols, ranks files by references from the changed scope
+ * + same-directory proximity, and renders a token-bounded map. No parser
+ * dependency, no shell, no network; reads are realpath-contained and capped.
+ */
+
+
+
+const repomap_MAX_FILE_BYTES = 120_000;
+const SCAN_READ_CAP = 8000;
+function repomap_safeRead(root, rel, cap = repomap_MAX_FILE_BYTES) {
+    try {
+        const realRoot = (0,external_node_fs_namespaceObject.realpathSync)(external_node_path_namespaceObject.resolve(root));
+        const real = (0,external_node_fs_namespaceObject.realpathSync)(external_node_path_namespaceObject.resolve(root, rel));
+        if (real !== realRoot && !real.startsWith(realRoot + external_node_path_namespaceObject.sep))
+            return null;
+        const st = (0,external_node_fs_namespaceObject.statSync)(real);
+        if (!st.isFile() || st.size > cap)
+            return null;
+        return (0,external_node_fs_namespaceObject.readFileSync)(real, "utf8").slice(0, SCAN_READ_CAP);
+    }
+    catch {
+        return null;
+    }
+}
+function dirOf(f) {
+    const d = external_node_path_namespaceObject.dirname(f);
+    return d === "." ? "" : d;
+}
+function buildRepoMap(root, repoFiles, opts = {}) {
+    const maxChars = Math.max(0, opts.maxChars ?? 1500);
+    const maxFiles = Math.max(0, Math.min(opts.maxFiles ?? 150, 1000));
+    const maxBytes = Math.max(0, Math.min(opts.maxScanBytes ?? 300_000, 2_000_000));
+    const focusFiles = (opts.focusFiles ?? []).filter(Boolean);
+    if (maxChars === 0 || maxFiles === 0 || maxBytes === 0) {
+        return { text: "", filesScanned: 0, bytesScanned: 0, entries: 0, truncated: false };
+    }
+    const focusText = focusFiles
+        .map((f) => repomap_safeRead(root, f, 80_000) ?? "")
+        .join("\n")
+        .slice(0, 60_000);
+    const focusDirs = new Set(focusFiles.map(dirOf));
+    const focusSet = new Set(focusFiles);
+    const ranked = [];
+    let filesScanned = 0;
+    let bytesScanned = 0;
+    let truncated = false;
+    for (const file of repoFiles) {
+        if (focusSet.has(file))
+            continue;
+        if (filesScanned >= maxFiles || bytesScanned >= maxBytes) {
+            truncated = true;
+            break;
+        }
+        const content = repomap_safeRead(root, file);
+        if (content === null)
+            continue;
+        filesScanned++;
+        bytesScanned += Buffer.byteLength(content, "utf8");
+        const symbols = extractDefinedNames(content, 12);
+        if (symbols.length === 0)
+            continue;
+        let refs = 0;
+        for (const s of symbols) {
+            if (new RegExp(`\\b${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(focusText))
+                refs++;
+        }
+        const sameDir = focusDirs.has(dirOf(file)) ? 2 : 0;
+        const score = refs * 10 + sameDir + Math.min(symbols.length, 5) * 0.1;
+        ranked.push({ file, symbols, score });
+    }
+    ranked.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
+    const lines = [];
+    let used = 0;
+    let entries = 0;
+    for (const e of ranked) {
+        const line = `- ${e.file}: ${e.symbols.join(", ")}`;
+        if (used + line.length + 1 > maxChars) {
+            truncated = true;
+            break;
+        }
+        lines.push(line);
+        used += line.length + 1;
+        entries++;
+    }
+    const text = lines.length > 0 ? `<repo_map>\n${lines.join("\n")}\n</repo_map>` : "";
+    return { text: text.length <= maxChars ? text : text.slice(0, maxChars), filesScanned, bytesScanned, entries, truncated };
+}
+
 ;// CONCATENATED MODULE: ./dist-src/verify.js
 /** Only medium/high model findings with a concrete line are worth verifying;
  * analyzer findings are deterministic and stay out of model judgement. */
@@ -49712,6 +49806,7 @@ function applyVerifierVerdicts(findings, targets, verdicts) {
 }
 
 ;// CONCATENATED MODULE: ./dist-src/main.js
+
 
 
 
@@ -50558,6 +50653,7 @@ async function run() {
         // built once, cache flags are settled across all reviews, and one warm-up
         // call writes each shared prefix before siblings read it.
         const sharedViews = new Map();
+        const sharedRepoMaps = new Map();
         const sharedAnalyzers = new Map();
         const cacheWarmGate = new CacheWarmGate();
         const cacheCoordinator = new CachePlanCoordinator(uniqueReviews.length);
@@ -50685,6 +50781,21 @@ async function run() {
                 const cachedView = sharedViews.get(viewKey);
                 if (cachedView)
                     return cachedView;
+                const repoMapChars = config.defaults.repo_map_chars ?? 0;
+                let repoMap = "";
+                if (repoMapChars > 0) {
+                    const mapKey = `${repoMapChars}|${files.slice().sort().join("\n")}`;
+                    const cachedMap = sharedRepoMaps.get(mapKey);
+                    if (cachedMap !== undefined)
+                        repoMap = cachedMap;
+                    else {
+                        const res = buildRepoMap(process.cwd(), repoIndex.files, { focusFiles: files, maxChars: repoMapChars });
+                        repoMap = res.text;
+                        sharedRepoMaps.set(mapKey, repoMap);
+                        if (repoMap)
+                            logDebug(`Review ${label}: repo map ${repoMap.length} chars from ${res.filesScanned} file(s), ${res.bytesScanned} bytes scanned`);
+                    }
+                }
                 const viewDiff = scopeDiff(files, useParsed, baseFiles.length);
                 let batches;
                 if (viewDiff.length <= maxDiffChars) {
@@ -50717,7 +50828,9 @@ async function run() {
                 logDebug(`Review ${label}: ${files.length}/${baseFiles.length} scoped file(s) sent (${viewDiff.length} chars)`);
                 const contexts = batches.map((batch) => {
                     const allowed = new Set(batch.files);
-                    const evidence = renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file)));
+                    const evidence = [renderAnalyzerEvidence(analyzerFindings.filter((f) => allowed.has(f.file))), repoMap]
+                        .filter(Boolean)
+                        .join("\n\n");
                     return buildContextBlock({
                         repoRoot: process.cwd(),
                         scopedFiles: batch.files,

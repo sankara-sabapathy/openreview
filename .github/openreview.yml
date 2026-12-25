@@ -48,6 +48,8 @@ defaults:
   # max_cost_usd: 5
   # Repo memory: reviewed suppression regexes loaded from this optional file.
   memory_file: .github/openreview-memory.yml
+  # Optional compact repo-map context budget (0 off; experimental).
+  repo_map_chars: 0
   # Cross-file context budget + noise defaults (commented = defaults shown).
   # max_context_chars: 20000
   # context_mode: auto # auto (enclosing-function/hunk excerpts) | full | off
