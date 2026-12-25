@@ -45122,6 +45122,12 @@ const OpenReviewConfig = objectType({
         // Max agents in flight per review. Unbounded fan-out rate-limits small
         // providers and turns retries into a 429 storm.
         max_concurrency: numberType().int().min(1).max(32).default(4),
+        // Independent reviews in flight (1-8, default 2). Shared token ledgers
+        // reserve input before calls, so parallel reviews cannot overspend.
+        max_parallel_reviews: numberType().int().min(1).max(8).default(2),
+        // Soft warning target in seconds (default 300 = 5 min). Exceeding it
+        // logs and adds a sticky note but does not cut the hard deadline.
+        latency_target_s: numberType().int().min(30).max(14400).default(300),
         max_context_chars: numberType().int().nonnegative().default(20000),
         context_mode: enumType(["auto", "full", "off"]).optional(),
         // Legacy alias; when unset, context_mode defaults to auto.
@@ -49797,6 +49803,13 @@ function checkFailure(verdict, status, opts) {
         return "OpenReview verdict: request_changes";
     return undefined;
 }
+/** Run independent review tasks with at most `limit` in flight, preserving
+ * input order. Shared token ledgers and repo caches are concurrency-safe. */
+async function runReviewBatch(reviews, task, limit) {
+    if (reviews.length === 0)
+        return [];
+    return runPooled(reviews.map((review) => () => task(review)), Math.max(1, Math.min(Math.floor(limit) || 1, reviews.length)));
+}
 /** Run thunks with at most `limit` in flight, preserving result order.
  * Takes thunks, NOT promises: an already-started promise is in flight before
  * the pool can see it, so passing promises caps nothing. */
@@ -49991,12 +50004,15 @@ async function run() {
         // timeout to what is left, and `runAgent` refuses to start once it is gone.
         const maxRuntimeS = config.defaults.max_runtime_s ?? 1200;
         const maxConcurrency = config.defaults.max_concurrency ?? 4;
+        const maxParallelReviews = config.defaults.max_parallel_reviews ?? 2;
+        const latencyTargetS = config.defaults.latency_target_s ?? 300;
         const maxTokensPerRun = config.defaults.max_tokens_per_run ?? 1_000_000;
         const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
         const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
         const runBudget = createTokenBudget(maxTokensPerRun);
         const deadlineAt = Date.now() + maxRuntimeS * 1000;
-        logInfo(`Run budget: ${maxRuntimeS}s total, ${maxConcurrency} agent(s) in flight per review; ` +
+        logInfo(`Run budget: ${maxRuntimeS}s total (soft target ${latencyTargetS}s), ${maxConcurrency} agent(s) in flight per review, ` +
+            `${maxParallelReviews} review(s) in parallel; ` +
             `tokens ${maxTokensPerRun > 0 ? formatTokens(maxTokensPerRun) + " run" : "unlimited run"} / ` +
             `${maxTokensPerAgent > 0 ? formatTokens(maxTokensPerAgent) + " per agent" : "unlimited per agent"}, ` +
             `max output ${formatTokens(maxOutputTokens)}/call` +
@@ -50009,7 +50025,10 @@ async function run() {
         // Stable session per workflow run (required by OpenCode Go/Zen routing).
         const sessionId = process.env.GITHUB_RUN_ID ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         logInfo(`Reviewing PR #${prNumber} in ${owner}/${repo}`);
+        const runStartedAt = Date.now();
+        const diffStartedAt = Date.now();
         const { fileNames, diff, headSha, omitted, truncated, totalFiles, stale } = await getPrDiff(octokit, owner, repo, prNumber, ctx.payload.pull_request?.head?.sha);
+        const diffFetchSeconds = (Date.now() - diffStartedAt) / 1000;
         if (stale) {
             // Head moved mid-fetch: the file list may mix two pushes. Abort — the
             // newer push triggers its own run. Outputs mirror the no-review path
@@ -50111,15 +50130,20 @@ async function run() {
         const seenReviewSignatures = new Set();
         const routingNotes = [];
         const verificationNotes = [];
-        for (const review of config.reviews) {
-            // Duplicate review definitions (same scope/agents/settings) would redo
-            // identical model work; skip the later copy and say so.
+        const uniqueReviews = config.reviews.filter((review) => {
             const reviewSig = reviewSignature(review, config.defaults);
             if (seenReviewSignatures.has(reviewSig)) {
                 logWarning(`Review ${review.id}: identical to an earlier review; skipped duplicate coverage.`);
-                continue;
+                return false;
             }
             seenReviewSignatures.add(reviewSig);
+            return true;
+        });
+        const runReviewTask = async (review) => {
+            const diffCoverage = [];
+            const routingNotes = [];
+            const verificationNotes = [];
+            const taskStartedAt = Date.now();
             const prior = priorByReview.get(review.id) ?? null;
             const fullScoped = inScope.filter((f) => matchesAny(f, review.if_paths));
             const incFiles = incDiff ? filterIgnored(incDiff.fileNames, incIgnore) : null;
@@ -50145,30 +50169,34 @@ async function run() {
                     ? "no new commits since the last review"
                     : "no new in-scope changes";
                 logInfo(`Review ${review.id}: incremental carry (${why}); ${p.findings.length} prior finding(s) stand.`);
-                perReview.push({
-                    id: review.id,
-                    verdict: p.verdict,
-                    findings: [],
-                    dismissed: [],
-                    errors: [],
-                    counted: true,
-                    postInline: review.verdict.post_inline !== false,
-                    agents: [],
-                    usage: [],
-                    carried: p.findings,
-                    ledger: [
-                        `\n> 🔁 Incremental since \`${p.sha.slice(0, 7)}\`: ${why}; ` +
-                            `${p.findings.length} prior finding(s) carried, verdict stands at ${p.verdict}.`,
-                    ],
-                });
-                continue;
+                return {
+                    entry: {
+                        id: review.id,
+                        verdict: p.verdict,
+                        findings: [],
+                        dismissed: [],
+                        errors: [],
+                        counted: true,
+                        postInline: review.verdict.post_inline !== false,
+                        agents: [],
+                        usage: [],
+                        carried: p.findings,
+                        ledger: [
+                            `\n> 🔁 Incremental since \`${p.sha.slice(0, 7)}\`: ${why}; ` +
+                                `${p.findings.length} prior finding(s) carried, verdict stands at ${p.verdict}.`,
+                        ],
+                    },
+                    coverage: diffCoverage,
+                    routing: routingNotes,
+                    verification: verificationNotes,
+                };
             }
             const incActive = mode.kind === "incremental";
             const baseFiles = incActive ? incFiles : inScope;
             const scopedFiles = incActive ? incScoped : fullScoped;
             if (scopedFiles.length === 0) {
                 logInfo(`Review ${review.id}: no matching paths, skipped.`);
-                continue;
+                return { coverage: diffCoverage, routing: routingNotes, verification: verificationNotes };
             }
             // Scoped diff (issue #47). `if_paths` used to decide only *whether* a
             // review ran — agents always got the whole PR diff, so a src/-only review
@@ -50196,9 +50224,11 @@ async function run() {
             // Built-in analyzers run once per review on this review's scoped files;
             // their exact findings are evidence for agents and also merged into the
             // final review deterministically (no model call).
+            const analyzerStartedAt = Date.now();
             const analyzerFindings = config.defaults.analyzers
                 ? analyzeDiff(useParsed, scopedFiles, { level: effortPlan.analyzerLevel })
                 : [];
+            const analyzersSeconds = (Date.now() - analyzerStartedAt) / 1000;
             if (analyzerFindings.length > 0) {
                 logInfo(`Review ${review.id}: built-in analyzers found ${analyzerFindings.length} deterministic finding(s).`);
             }
@@ -50283,6 +50313,7 @@ async function run() {
             if (effortPlan.effort === "frugal" && uniqueSubDefs.length > 0) {
                 logInfo(`Review ${review.id}: frugal effort — skipping ${uniqueSubDefs.length} subagent(s); main runs as a plain reviewer.`);
             }
+            const contextStartedAt = Date.now();
             const mainContextFiles = [...review.context_files, ...(mainDef.context_files ?? [])];
             const mainView = buildView(scopedFiles, review.id, mainContextFiles);
             // Specialist evidence scopes: resolve each subagent's if_paths to a
@@ -50305,6 +50336,7 @@ async function run() {
                 subDefs.push(s);
                 subViews.push(sameScope ? mainView : buildView(files, `${review.id}/${s.name}`, ctxFiles));
             }
+            const contextSeconds = (Date.now() - contextStartedAt) / 1000;
             const groupOf = (a) => {
                 let prov = config.providers[a.provider];
                 if (!prov) {
@@ -50503,6 +50535,7 @@ async function run() {
             const mainWarmGroup = !synthesize && (cachePlan.mainPlain.diff || cachePlan.mainPlain.context) ? mainGroup : undefined;
             // Bounded fan-out (issue #51), with one warm-up call per same-model
             // group (M3) so siblings read the cached prefix instead of all missing.
+            const agentsStartedAt = Date.now();
             const { results, findings: merged, dismissed, synthesis, reported } = await runReviewAgents({
                 main: mainTask,
                 subs: subTasks,
@@ -50512,6 +50545,7 @@ async function run() {
                 subWarmGroups,
                 mainWarmGroup,
             });
+            const agentsSeconds = (Date.now() - agentsStartedAt) / 1000;
             // Deterministic analyzer findings are exact file:line evidence; merge
             // them before dedupe/grounding so they render and vote like any finding.
             let findings = mergeAnalyzerFindings(merged, analyzerFindings);
@@ -50575,6 +50609,7 @@ async function run() {
             // capped set of medium/high model findings (auto = deep effort only).
             // Never verifies deterministic analyzer findings, incremental runs, or
             // a checkout without the PR head. Any failure keeps every finding.
+            const verifyStartedAt = Date.now();
             const verificationSpends = [];
             const verifyMode = config.defaults.verify ?? "auto";
             const maxVerify = config.defaults.max_verify_findings ?? 5;
@@ -50654,6 +50689,7 @@ async function run() {
                     }
                 }
             }
+            const verifySeconds = (Date.now() - verifyStartedAt) / 1000;
             // Incremental validation (issue #18): link this round's findings back
             // to the carried priors. Fixed findings neither show nor vote;
             // still-open and new findings vote as usual. Unmatched priors stay
@@ -50729,69 +50765,103 @@ async function run() {
                 verdict = "comment";
                 logWarning(`Review ${review.id}: ${carried.length} prior finding(s) carried unverified - flooring to comment instead of a clean approve.`);
             }
-            perReview.push({
-                id: review.id,
-                verdict,
-                findings,
-                synthesis,
-                dismissed,
-                errors: agentErrors,
-                counted: counted > 0,
-                // verdict.post_inline finally honored (issue #53): a review that opts
-                // out contributes no inline comments, only sticky rows.
-                postInline: review.verdict.post_inline !== false,
-                agents: results.map((r) => ({
-                    agent: r.agent,
-                    providerName: r.providerName,
-                    outcome: r.outcome,
-                    seconds: r.seconds,
-                    fallback: describeFallback(r.legs),
-                })),
-                usage: [
-                    ...results
-                        // Every agent that started an attempt is accounted for (issue #52):
-                        // failed agents carry their spend on the error, so only agents that
-                        // never started (no key, no budget left) are absent — and those are
-                        // named separately in the skipped-key warning below.
-                        .filter((r) => r.attempts > 0)
-                        .flatMap((r) => {
-                        // A fallback chain spent on every model it tried (issue #101):
-                        // one record per leg so the Models footer names each of them.
-                        return r.legs && r.legs.length > 1
-                            ? r.legs
-                                .filter((l) => l.attempts > 0)
-                                .map((l) => ({
-                                agent: r.agent,
-                                model: l.model,
-                                usage: l.usage,
-                                seconds: l.seconds,
-                                attempts: l.attempts,
-                                startedAt: l.startedAt,
-                                endedAt: l.endedAt,
-                            }))
-                            : [{
-                                    agent: r.agent,
-                                    // Resolved model travels with the result: dotted refs
-                                    // (`opencode.flash`) have no top-level entry to look up (issue #67).
-                                    model: r.model,
-                                    usage: r.usage,
-                                    seconds: r.seconds,
-                                    attempts: r.attempts,
-                                    startedAt: r.startedAt,
-                                    endedAt: r.endedAt,
-                                }];
-                    }),
-                    ...verificationSpends,
-                ],
-                carried: carried.length > 0 ? carried : undefined,
-                ledger,
-            });
             if (counted === 0) {
                 logWarning(`Review ${review.id}: ${results.length} agent(s), none reviewed (no usable result) — ` +
                     `excluded from the verdict.`);
             }
             logInfo(`Review ${review.id}: ${findings.length} findings -> ${verdict}${counted > 0 ? "" : " (excluded)"}`);
+            const totalSeconds = (Date.now() - taskStartedAt) / 1000;
+            return {
+                entry: {
+                    id: review.id,
+                    verdict,
+                    findings,
+                    synthesis,
+                    dismissed,
+                    errors: agentErrors,
+                    counted: counted > 0,
+                    // verdict.post_inline finally honored (issue #53): a review that opts
+                    // out contributes no inline comments, only sticky rows.
+                    postInline: review.verdict.post_inline !== false,
+                    agents: results.map((r) => ({
+                        agent: r.agent,
+                        providerName: r.providerName,
+                        outcome: r.outcome,
+                        seconds: r.seconds,
+                        fallback: describeFallback(r.legs),
+                    })),
+                    usage: [
+                        ...results
+                            // Every agent that started an attempt is accounted for (issue #52):
+                            // failed agents carry their spend on the error, so only agents that
+                            // never started (no key, no budget left) are absent — and those are
+                            // named separately in the skipped-key warning below.
+                            .filter((r) => r.attempts > 0)
+                            .flatMap((r) => {
+                            // A fallback chain spent on every model it tried (issue #101):
+                            // one record per leg so the Models footer names each of them.
+                            return r.legs && r.legs.length > 1
+                                ? r.legs
+                                    .filter((l) => l.attempts > 0)
+                                    .map((l) => ({
+                                    agent: r.agent,
+                                    model: l.model,
+                                    usage: l.usage,
+                                    seconds: l.seconds,
+                                    attempts: l.attempts,
+                                    startedAt: l.startedAt,
+                                    endedAt: l.endedAt,
+                                }))
+                                : [{
+                                        agent: r.agent,
+                                        // Resolved model travels with the result: dotted refs
+                                        // (`opencode.flash`) have no top-level entry to look up (issue #67).
+                                        model: r.model,
+                                        usage: r.usage,
+                                        seconds: r.seconds,
+                                        attempts: r.attempts,
+                                        startedAt: r.startedAt,
+                                        endedAt: r.endedAt,
+                                    }];
+                        }),
+                        ...verificationSpends,
+                    ],
+                    carried: carried.length > 0 ? carried : undefined,
+                    ledger,
+                },
+                coverage: diffCoverage,
+                routing: routingNotes,
+                verification: verificationNotes,
+                timings: {
+                    review: review.id,
+                    analyzers: analyzersSeconds,
+                    context: contextSeconds,
+                    agents: agentsSeconds,
+                    verify: verifySeconds,
+                    total: totalSeconds,
+                },
+            };
+        };
+        const reviewStartedAt = Date.now();
+        const reviewResults = await runReviewBatch(uniqueReviews, runReviewTask, maxParallelReviews);
+        const stageTimings = [];
+        for (const res of reviewResults) {
+            if (res.entry)
+                perReview.push(res.entry);
+            diffCoverage.push(...res.coverage);
+            routingNotes.push(...res.routing);
+            verificationNotes.push(...res.verification);
+            if (res.timings)
+                stageTimings.push(res.timings);
         }
+        const reviewPhaseSeconds = (Date.now() - reviewStartedAt) / 1000;
+        for (const t of stageTimings) {
+            logInfo(`Timing ${t.review}: total ${t.total.toFixed(1)}s ` +
+                `(analyzers ${t.analyzers.toFixed(2)}s, context ${t.context.toFixed(2)}s, ` +
+                `agents+synth ${t.agents.toFixed(2)}s, verify ${t.verify.toFixed(2)}s)`);
+        }
+        logInfo(`Timing: diff fetch ${diffFetchSeconds.toFixed(2)}s, review phase ${reviewPhaseSeconds.toFixed(2)}s ` +
+            `(${uniqueReviews.length} review(s), parallelism ${maxParallelReviews})`);
         // Deliberately no checkFailure here: nothing was in scope, and a config
         // whose reviews are path-scoped must not go red on every unrelated PR.
         if (perReview.length === 0) {
@@ -50876,6 +50946,17 @@ async function run() {
         if (verificationNotes.length > 0) {
             extras.push(`\n\n${verificationNotes.join("\n>\n")}`);
         }
+        const elapsedSeconds = (Date.now() - runStartedAt) / 1000;
+        const slowestTiming = stageTimings.reduce((max, t) => (max === null || t.total > max.total ? t : max), null);
+        extras.push(`\n<sub>Latency: ${elapsedSeconds.toFixed(1)}s so far (target ${latencyTargetS}s) · diff fetch ${diffFetchSeconds.toFixed(1)}s · ` +
+            `review phase ${reviewPhaseSeconds.toFixed(1)}s` +
+            (slowestTiming ? ` · slowest ${slowestTiming.review} ${slowestTiming.total.toFixed(1)}s` : "") +
+            `</sub>`);
+        if (elapsedSeconds > latencyTargetS) {
+            logWarning(`Latency: ${elapsedSeconds.toFixed(1)}s exceeded the ${latencyTargetS}s target.`);
+            extras.push(`\n\n> ⚠️ Soft latency target ${latencyTargetS}s exceeded (${elapsedSeconds.toFixed(1)}s so far). ` +
+                `See stage timings in the run log.`);
+        }
         if (diffCoverage.length > 0) {
             extras.push(`\n\n> ⚠️ Diff coverage: ${diffCoverage.join("; ")}. ` +
                 `Raise \`defaults.max_diff_batches\` or \`defaults.max_diff_chars\`, or narrow \`if_paths\`, to review more.`);
@@ -50929,6 +51010,7 @@ async function run() {
         // Inline review runs BEFORE the single sticky publish so a dropped-count
         // note can ride along in the sticky (issue #53). Skipped entirely on dry
         // runs — like the sticky publish below, it must never touch the API.
+        const inlineStartedAt = Date.now();
         if (!dryRun && selectInlineFindings(perReview).length > 0) {
             try {
                 // Commentable ranges from the full parsed diff (issue #53): a finding
@@ -50945,12 +51027,14 @@ async function run() {
                 logWarning(`Inline review failed (non-fatal): ${e.message}`);
             }
         }
+        const inlineSeconds = (Date.now() - inlineStartedAt) / 1000;
         const mode = config.global_verdict.sticky_comment_mode ?? "update";
         if (dryRun) {
             const preview = mode === "append" ? "(append section preview)" : stickyBase + extras.join("");
             logInfo(`DRY RUN verdict=${global} status=${status} mode=${mode}\n${preview.slice(0, 2000)}`);
             return;
         }
+        const stickyStartedAt = Date.now();
         if (config.global_verdict.sticky_comment) {
             if (mode === "append") {
                 const section = renderAppendSection({
@@ -50990,6 +51074,9 @@ async function run() {
             const signals = await collectFeedbackSignals(octokit, owner, repo, prNumber);
             logInfo(`Feedback signals: ${JSON.stringify(signals.totals)} across ${signals.comments.length} bot comment(s).`);
         }
+        const stickySeconds = (Date.now() - stickyStartedAt) / 1000;
+        logInfo(`Timing: publish inline ${inlineSeconds.toFixed(2)}s, sticky+feedback ${stickySeconds.toFixed(2)}s, ` +
+            `total run ${((Date.now() - runStartedAt) / 1000).toFixed(2)}s`);
         const failure = checkFailure(global, status, config.global_verdict);
         if (failure)
             core.setFailed(failure);

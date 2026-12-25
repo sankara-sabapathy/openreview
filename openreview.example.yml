@@ -26,6 +26,8 @@ defaults:
   verify: auto # bounded read-only verification: auto = deep effort only | always | off
   max_verify_findings: 5 # medium/high model findings checked per review (0 disables)
   max_concurrency: 4 # agents in flight per review (1-32)
+  max_parallel_reviews: 2 # independent reviews in flight concurrently (1-8)
+  latency_target_s: 300 # soft wall-clock target; exceeding logs + notes (hard cap is max_runtime_s)
 
 providers:
   claude:

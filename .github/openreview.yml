@@ -41,6 +41,9 @@ defaults:
   # Agents in flight per review (1-32, default 4). Unbounded fan-out rate-limits
   # small providers and turns a retry wave into a 429 storm.
   max_concurrency: 4
+  # Independent reviews in flight (1-8, default 2) + soft latency target (default 300s).
+  max_parallel_reviews: 2
+  latency_target_s: 300
   # Cross-file context budget + noise defaults (commented = defaults shown).
   # max_context_chars: 20000
   # context_mode: auto # auto (enclosing-function/hunk excerpts) | full | off
