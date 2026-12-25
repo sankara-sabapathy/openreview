@@ -44502,6 +44502,13 @@ const AuthConfig = objectType({
 // extra_body, json_mode support, retry/timeout budget). Transport and
 // credential always come from the entry that owns the chain: switching models
 // is the point, switching keys is not.
+// USD per 1M tokens (R6). Optional cache rates default to the input rate.
+const PricingConfig = objectType({
+    input: numberType().nonnegative(),
+    output: numberType().nonnegative(),
+    cache_read: numberType().nonnegative().optional(),
+    cache_write: numberType().nonnegative().optional(),
+});
 const FallbackModel = unionType([
     stringType().min(1),
     objectType({
@@ -44510,6 +44517,7 @@ const FallbackModel = unionType([
         timeout_s: numberType().int().min(10).max(600).optional(),
         json_mode: booleanType().optional(),
         extra_body: recordType(unknownType()).optional(),
+        pricing: PricingConfig.optional(),
     }),
 ]);
 const ProviderConfig = objectType({
@@ -44545,6 +44553,8 @@ const ProviderConfig = objectType({
     json_mode: booleanType().default(true),
     // Extra JSON body fields merged into the request (provider-specific params).
     extra_body: recordType(unknownType()).default({}),
+    // Optional USD per 1M tokens pricing for cost reporting/budgets (R6).
+    pricing: PricingConfig.optional(),
     // Models tried in order when this one is unavailable or keeps failing
     // (issue #101). Absent = today's behavior: one model, fail after retries.
     fallback_models: arrayType(FallbackModel).max(5).optional(),
@@ -44567,6 +44577,7 @@ const ProviderConfig = objectType({
         timeout_s: numberType().int().min(10).max(600).optional(),
         json_mode: booleanType().optional(),
         extra_body: recordType(unknownType()).optional(),
+        pricing: PricingConfig.optional(),
         fallback_models: arrayType(FallbackModel).max(5).optional(),
     })).default({}),
 });
@@ -45128,6 +45139,9 @@ const OpenReviewConfig = objectType({
         // Soft warning target in seconds (default 300 = 5 min). Exceeding it
         // logs and adds a sticky note but does not cut the hard deadline.
         latency_target_s: numberType().int().min(30).max(14400).default(300),
+        // USD budget for the whole run (0 disables). Requires provider pricing
+        // to enforce; unpriced calls still run and report cost as unknown.
+        max_cost_usd: numberType().nonnegative().default(0),
         max_context_chars: numberType().int().nonnegative().default(20000),
         context_mode: enumType(["auto", "full", "off"]).optional(),
         // Legacy alias; when unset, context_mode defaults to auto.
@@ -45780,6 +45794,60 @@ function addUsage(a, b) {
 function uncachedInput(u) {
     return Math.max(0, u.in - (u.cacheRead ?? 0) - (u.cacheWrite ?? 0));
 }
+/** Estimated USD cost for normalized usage at per-1M-token rates. Cache rates
+ * default to the ordinary input rate when not given. Null when unpriced. */
+function costUsd(usage, pricing) {
+    if (!usage || !pricing)
+        return null;
+    const readRate = pricing.cache_read ?? pricing.input;
+    const writeRate = pricing.cache_write ?? pricing.input;
+    return ((uncachedInput(usage) * pricing.input +
+        (usage.cacheRead ?? 0) * readRate +
+        (usage.cacheWrite ?? 0) * writeRate +
+        usage.out * pricing.output) /
+        1_000_000);
+}
+function formatUsd(x) {
+    if (x === 0)
+        return "$0";
+    if (x < 0.0001)
+        return "<$0.0001";
+    if (x < 1)
+        return `$${x.toFixed(4)}`;
+    return `$${x.toFixed(2)}`;
+}
+function createCostBudget(limit) {
+    return typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? { limit, spent: 0, reserved: 0 }
+        : undefined;
+}
+function remainingCost(b) {
+    return b ? Math.max(0, b.limit - b.spent - b.reserved) : Infinity;
+}
+function reserveCost(b, amount) {
+    if (!b)
+        return true;
+    if (b.limit - b.spent - b.reserved < amount - 1e-12)
+        return false;
+    b.reserved += amount;
+    return true;
+}
+function releaseCost(b, amount) {
+    if (b)
+        b.reserved = Math.max(0, b.reserved - amount);
+}
+function chargeCost(b, amount) {
+    if (b)
+        b.spent += Math.max(0, amount);
+}
+/** Earned cost for an attempt; when a gateway omits usage, price the
+ * conservative token estimate instead of allowing free spend. */
+function attemptCost(usage, pricing, estimatedInputTokens, rawChars) {
+    if (!pricing)
+        return null;
+    const u = usage ?? { in: estimatedInputTokens, out: Math.ceil(rawChars / 3) };
+    return costUsd(u, pricing);
+}
 function num(v) {
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
@@ -46336,6 +46404,7 @@ async function runAgent(opts) {
     const promptText = prompt.system + "\n\n" + prompt.blocks.map((b) => b.text).join("\n\n");
     const estimatedInput = estimateTokens(promptText);
     const budgets = [opts.runBudget, opts.agentBudget];
+    const pricing = opts.provider.pricing;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         // Re-check the deadline before EVERY attempt. A retry is a new HTTP call:
         // it must not start once the run budget is gone, or the run overruns
@@ -46358,11 +46427,32 @@ async function runAgent(opts) {
             lastError = "token budget exhausted";
             break;
         }
+        // USD budget pre-check (only when this model has pricing).
+        const estInputCost = pricing ? (estimatedInput * pricing.input) / 1_000_000 : 0;
+        if (opts.runCostBudget && pricing) {
+            const minOutCost = pricing.output / 1_000_000;
+            if (remainingCost(opts.runCostBudget) + 1e-12 < estInputCost + minOutCost) {
+                logWarning(`Agent ${opts.agentName}: cost budget exhausted before attempt ${attempt} ` +
+                    `(need ~$${(estInputCost + minOutCost).toFixed(4)}, $${remainingCost(opts.runCostBudget).toFixed(4)} left).`);
+                if (attempt === 1) {
+                    const now = Date.now();
+                    return { findings: [], usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+                }
+                lastError = "cost budget exhausted";
+                break;
+            }
+        }
         reserveBudgets(budgets, estimatedInput);
+        reserveCost(opts.runCostBudget, estInputCost);
         const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
-        const effectiveMaxTokens = Number.isFinite(afterReserve)
+        const tokenCap = Number.isFinite(afterReserve)
             ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
             : configuredMaxTokens;
+        const costLeft = remainingCost(opts.runCostBudget);
+        const costCap = pricing && pricing.output > 0 && Number.isFinite(costLeft)
+            ? Math.max(1, Math.floor((costLeft / pricing.output) * 1_000_000))
+            : configuredMaxTokens;
+        const effectiveMaxTokens = Math.min(tokenCap, costCap);
         attemptsMade = attempt;
         const timeoutMs = opts.deadlineAt === undefined
             ? perAttempt
@@ -46415,11 +46505,16 @@ async function runAgent(opts) {
             // Release the input reservation and charge actual spend. When a provider
             // omits usage, charge a conservative estimate so budgets cannot be
             // bypassed by gateways that never report tokens.
+            const rawChars = String(raw || "").length;
             const charged = attemptUsage
                 ? attemptUsage.in + attemptUsage.out
-                : estimatedInput + Math.ceil(String(raw || "").length / 3);
+                : estimatedInput + Math.ceil(rawChars / 3);
             releaseBudgets(budgets, estimatedInput);
             chargeBudgets(budgets, charged);
+            const attemptUsd = attemptCost(attemptUsage, pricing, estimatedInput, rawChars);
+            releaseCost(opts.runCostBudget, estInputCost);
+            if (attemptUsd !== null)
+                chargeCost(opts.runCostBudget, attemptUsd);
         }
         // With a fallback model waiting, a retired/unknown/out-of-quota model is
         // not worth retrying even when the gateway reports it as a 5xx: hand over
@@ -46569,7 +46664,7 @@ async function runAgentWithFallback(opts, run = runAgent) {
             const r = await run({ ...opts, provider: p, failFastOnModelError: i + 1 < chain.length });
             legs.push({
                 model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
-                startedAt: r.startedAt, endedAt: r.endedAt,
+                startedAt: r.startedAt, endedAt: r.endedAt, pricing: p.pricing,
             });
             return { ...r, model: p.model, legs };
         }
@@ -46579,6 +46674,7 @@ async function runAgentWithFallback(opts, run = runAgent) {
             const now = Date.now();
             legs.push({
                 model: p.model,
+                pricing: p.pricing,
                 usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
                 seconds: failed?.seconds ?? 0,
                 attempts: failed?.attempts ?? 1,
@@ -46616,6 +46712,7 @@ async function runTextAgent(opts) {
     const prompt = { system: opts.system, blocks: [{ text: opts.user }] };
     const estimatedInput = estimateTokens(`${opts.system}\n\n${opts.user}`);
     const budgets = [opts.runBudget, opts.agentBudget];
+    const pricing = opts.provider.pricing;
     let spent = null;
     let raw = "";
     let lastError = "";
@@ -46639,11 +46736,31 @@ async function runTextAgent(opts) {
             lastError = "token budget exhausted";
             break;
         }
+        const estInputCost = pricing ? (estimatedInput * pricing.input) / 1_000_000 : 0;
+        if (opts.runCostBudget && pricing) {
+            const minOutCost = pricing.output / 1_000_000;
+            if (remainingCost(opts.runCostBudget) + 1e-12 < estInputCost + minOutCost) {
+                logWarning(`Agent ${opts.agentName}: cost budget exhausted before attempt ${attempt} ` +
+                    `(need ~$${(estInputCost + minOutCost).toFixed(4)}, $${remainingCost(opts.runCostBudget).toFixed(4)} left).`);
+                if (attempt === 1) {
+                    const now = Date.now();
+                    return { text: "", usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+                }
+                lastError = "cost budget exhausted";
+                break;
+            }
+        }
         reserveBudgets(budgets, estimatedInput);
+        reserveCost(opts.runCostBudget, estInputCost);
         const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
-        const effectiveMaxTokens = Number.isFinite(afterReserve)
+        const tokenCap = Number.isFinite(afterReserve)
             ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
             : configuredMaxTokens;
+        const costLeft = remainingCost(opts.runCostBudget);
+        const costCap = pricing && pricing.output > 0 && Number.isFinite(costLeft)
+            ? Math.max(1, Math.floor((costLeft / pricing.output) * 1_000_000))
+            : configuredMaxTokens;
+        const effectiveMaxTokens = Math.min(tokenCap, costCap);
         attemptsMade = attempt;
         const timeoutMs = opts.deadlineAt === undefined
             ? perAttempt
@@ -46675,11 +46792,16 @@ async function runTextAgent(opts) {
             raw = "";
         }
         finally {
+            const rawChars = String(raw || "").length;
             const charged = attemptUsage
                 ? attemptUsage.in + attemptUsage.out
-                : estimatedInput + Math.ceil(String(raw || "").length / 3);
+                : estimatedInput + Math.ceil(rawChars / 3);
             releaseBudgets(budgets, estimatedInput);
             chargeBudgets(budgets, charged);
+            const attemptUsd = attemptCost(attemptUsage, pricing, estimatedInput, rawChars);
+            releaseCost(opts.runCostBudget, estInputCost);
+            if (attemptUsd !== null)
+                chargeCost(opts.runCostBudget, attemptUsd);
         }
         if (attempt < maxAttempts && isRetryableError(lastError)) {
             if (lastError.startsWith("empty content")) {
@@ -46713,7 +46835,7 @@ async function runTextAgentWithFallback(opts, run = runTextAgent) {
             const r = await run({ ...opts, provider: p });
             legs.push({
                 model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
-                startedAt: r.startedAt, endedAt: r.endedAt,
+                startedAt: r.startedAt, endedAt: r.endedAt, pricing: p.pricing,
             });
             return { ...r, model: p.model, legs };
         }
@@ -46723,6 +46845,7 @@ async function runTextAgentWithFallback(opts, run = runTextAgent) {
             const now = Date.now();
             legs.push({
                 model: p.model,
+                pricing: p.pricing,
                 usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
                 seconds: failed?.seconds ?? 0,
                 attempts: failed?.attempts ?? 1,
@@ -49645,7 +49768,9 @@ function summarizeUsage(records) {
     const byModel = new Map();
     for (const u of records) {
         const e = byModel.get(u.model) ?? {
-            In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt,
+            In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+            cost: 0, costKnown: false, costUnknown: false,
+            known: false, unknown: false, start: u.startedAt, end: u.endedAt,
         };
         if (u.usage) {
             e.In += u.usage.in;
@@ -49654,9 +49779,19 @@ function summarizeUsage(records) {
             e.cacheWrite += u.usage.cacheWrite ?? 0;
             e.reasoning += u.usage.reasoning ?? 0;
             e.known = true;
+            const c = costUsd(u.usage, u.pricing);
+            if (c !== null) {
+                e.cost += c;
+                e.costKnown = true;
+            }
+            else {
+                e.costUnknown = true;
+            }
         }
         else {
             e.unknown = true;
+            if (u.pricing)
+                e.costUnknown = true;
         }
         e.start = Math.min(e.start, u.startedAt);
         e.end = Math.max(e.end, u.endedAt);
@@ -49677,10 +49812,12 @@ function summarizeUsage(records) {
             ? ` · cache ${formatTokens(e.cacheRead)} read/${formatTokens(e.cacheWrite)} write`
             : "";
         const reasoning = e.reasoning > 0 ? ` · reasoning ${formatTokens(e.reasoning)}` : "";
+        const cost = e.costKnown ? ` · ≈${formatUsd(e.cost)}${e.costUnknown ? "+" : ""}` : "";
         return (`${m} ${formatTokens(e.In)}/${formatTokens(e.Out)}${partial}` +
             (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : "") +
             cache +
-            reasoning);
+            reasoning +
+            cost);
     })
         .join(" · ");
     const agentsLine = records
@@ -49962,6 +50099,7 @@ async function runAskFlow(opts) {
             deadlineAt: opts.deadlineAt,
             runBudget: createTokenBudget(config.defaults.max_tokens_per_run),
             agentBudget: createTokenBudget(config.defaults.max_tokens_per_agent),
+            runCostBudget: createCostBudget(config.defaults.max_cost_usd),
             maxOutputTokens: config.defaults.max_output_tokens,
         });
         answer = r.text;
@@ -50085,13 +50223,16 @@ async function run() {
         const maxTokensPerRun = config.defaults.max_tokens_per_run ?? 1_000_000;
         const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
         const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
+        const maxCostUsd = config.defaults.max_cost_usd ?? 0;
         const runBudget = createTokenBudget(maxTokensPerRun);
+        const runCostBudget = createCostBudget(maxCostUsd);
         const deadlineAt = Date.now() + maxRuntimeS * 1000;
         logInfo(`Run budget: ${maxRuntimeS}s total (soft target ${latencyTargetS}s), ${maxConcurrency} agent(s) in flight per review, ` +
             `${maxParallelReviews} review(s) in parallel; ` +
             `tokens ${maxTokensPerRun > 0 ? formatTokens(maxTokensPerRun) + " run" : "unlimited run"} / ` +
             `${maxTokensPerAgent > 0 ? formatTokens(maxTokensPerAgent) + " per agent" : "unlimited per agent"}, ` +
             `max output ${formatTokens(maxOutputTokens)}/call` +
+            (maxCostUsd > 0 ? `, USD budget $${maxCostUsd}` : "") +
             (config.reviews.length > 1
                 ? `; projected worst case ~${Math.ceil((config.reviews.length *
                     config.reviews.reduce((n, r) => n + 1 + r.subagents.length, 0) *
@@ -50510,6 +50651,7 @@ async function run() {
                     return {
                         findings: [],
                         usage: failed?.usageTotal ?? null,
+                        pricing: p.pricing,
                         seconds: failed?.seconds ?? 0,
                         attempts: failed?.attempts ?? 1,
                         startedAt: failed?.startedAt ?? now,
@@ -50568,6 +50710,7 @@ async function run() {
                         agent: a.name,
                         providerName: a.provider,
                         model: last.model,
+                        pricing: last.pricing,
                         synthesis: isMain ? mergeSynthesisBatches(parts) : undefined,
                         legs,
                     };
@@ -50600,6 +50743,7 @@ async function run() {
                             cacheContext: flags.context,
                             runBudget,
                             agentBudget,
+                            runCostBudget,
                             maxOutputTokens,
                         });
                         // Cross-review warm-once: first call for a shared prefix writes the
@@ -50612,6 +50756,7 @@ async function run() {
                     const toTask = (result) => ({
                         findings: result.findings,
                         usage: result.usage,
+                        pricing: result.legs?.[result.legs.length - 1]?.pricing ?? p.pricing,
                         seconds: result.seconds,
                         attempts: result.attempts,
                         startedAt: result.startedAt,
@@ -50776,6 +50921,7 @@ async function run() {
                                 deadlineAt,
                                 runBudget,
                                 agentBudget: createTokenBudget(maxTokensPerAgent),
+                                runCostBudget,
                                 maxOutputTokens: Math.min(maxOutputTokens, 1200),
                             });
                             if (r.attempts > 0 || r.usage) {
@@ -50783,6 +50929,7 @@ async function run() {
                                     agent: `${review.id}:verifier`,
                                     model: r.model,
                                     usage: r.usage,
+                                    pricing: providerDef.pricing,
                                     seconds: r.seconds,
                                     attempts: r.attempts,
                                     startedAt: r.startedAt,
@@ -50935,6 +51082,7 @@ async function run() {
                                     agent: r.agent,
                                     model: l.model,
                                     usage: l.usage,
+                                    pricing: l.pricing,
                                     seconds: l.seconds,
                                     attempts: l.attempts,
                                     startedAt: l.startedAt,
@@ -50946,6 +51094,7 @@ async function run() {
                                         // (`opencode.flash`) have no top-level entry to look up (issue #67).
                                         model: r.model,
                                         usage: r.usage,
+                                        pricing: r.pricing,
                                         seconds: r.seconds,
                                         attempts: r.attempts,
                                         startedAt: r.startedAt,
@@ -51070,7 +51219,8 @@ async function run() {
         // (max(end) - min(start)), not the sum of per-call durations — with
         // concurrent agents the sum understates tok/s (two 60s calls of 1k tokens
         // each used to report 500 tok/s for 1k tokens in 60s).
-        const { modelsLine, agentsLine } = summarizeUsage(perReview.flatMap((r) => r.usage));
+        const spendRecords = perReview.flatMap((r) => r.usage);
+        const { modelsLine, agentsLine } = summarizeUsage(spendRecords);
         // Per-run footer extras: shared by update mode (appended to the sticky)
         // and append mode (inside the run's section) — issue #69.
         const extras = [];
@@ -51118,6 +51268,18 @@ async function run() {
             extras.push(`\n<sub>Token budget: ${formatTokens(runBudget.spent)}/${formatTokens(runBudget.limit)} run` +
                 (maxTokensPerAgent > 0 ? ` · ${formatTokens(maxTokensPerAgent)}/agent max` : "") +
                 ` · ${formatTokens(maxOutputTokens)}/call output max</sub>`);
+        }
+        const pricedCosts = spendRecords
+            .map((r) => costUsd(r.usage, r.pricing))
+            .filter((c) => c !== null);
+        if (pricedCosts.length > 0) {
+            const totalCost = pricedCosts.reduce((a, b) => a + b, 0);
+            const partial = spendRecords.some((r) => r.usage !== null && !r.pricing);
+            const costLine = `\n<sub>Cost: ≈${formatUsd(totalCost)}${partial ? "+" : ""} estimated` +
+                (runCostBudget ? ` / $${runCostBudget.limit} max` : "") +
+                `</sub>`;
+            extras.push(costLine);
+            logInfo(`Cost: ≈${formatUsd(totalCost)}${partial ? "+" : ""} estimated (priced calls)`);
         }
         const budgetExhausted = perReview.flatMap((r) => r.agents).filter((a) => a.outcome === "budget-exhausted");
         if (budgetExhausted.length > 0) {

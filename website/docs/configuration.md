@@ -30,6 +30,7 @@ defaults:
   max_concurrency: 4            # agents in flight per review (default 4)
   max_parallel_reviews: 2       # independent reviews in flight concurrently (1-8, default 2)
   latency_target_s: 300         # soft latency target (default 300s); warn + sticky note when exceeded
+  max_cost_usd: 0               # USD run budget (0 disables); requires provider pricing
   max_context_chars: 20000       # context budget per review (0 = diff only)
   context_mode: auto             # auto (default): enclosing-function/hunk excerpts | full: whole changed files | off: no context block
   # include_full_files: false    # legacy alias: true => full, false => auto (when context_mode is not set)
@@ -215,6 +216,35 @@ Safety model:
 
 Set `verify: off` to disable, `verify: always` to verify non-deep reviews too,
 or `max_verify_findings: 0` to disable by cap.
+
+## Cost tracking and USD budgets
+
+Pricing is optional and configured per provider/model as USD per 1M tokens
+(`input`, `output`, optional `cache_read` / `cache_write`; cache rates default
+to the input rate):
+
+```yaml
+providers:
+  claude:
+    model: claude-sonnet-5
+    key_from: secrets.ANTHROPIC_API_KEY
+    pricing: { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 }
+defaults:
+  max_cost_usd: 5   # 0 disables; requires pricing to enforce
+```
+
+- When pricing is present, the sticky Models/Agents footer and benchmark report
+  add estimated USD cost; unpriced calls stay unknown/partial, never $0.
+- `defaults.max_cost_usd` uses the same reserve-before-call ledger as tokens:
+  a call that cannot fit estimated input + one output token cost is skipped as
+  `budget-exhausted`; output tokens are clamped to the remaining USD budget.
+  Requests that fail without reported usage are charged at the conservative
+  token estimate so budgets cannot be bypassed.
+- Provider `pricing` can be overridden per `models.*` entry and per
+  `fallback_models` step (fallback steps inherit the pricing of the model they
+  replace unless they set their own).
+- Optional model escalation routing is not enabled by default in this slice;
+  pricing/budgets work with the configured agent models.
 
 ## Prompt caching
 

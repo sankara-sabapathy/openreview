@@ -131,6 +131,18 @@ describe("benchmark usage reporting", () => {
     });
   });
 
+  it("adds USD cost columns and comparison rows when pricing is configured", () => {
+    const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [bug()] };
+    const s = scoreCase(c, [f(11)], opts);
+    s.usage = { calls: 2, known: 2, tokens: { in: 1000, out: 100 }, costUsd: 0.0123 };
+    const t = totals([s]);
+    const report = renderReport([s], t);
+    assert.match(report, /\| case \| calls \| uncached in \| cache read \| cache write \| out \| reasoning \| tok\/TP \| cost \|/);
+    assert.match(report, /\| c \| 2 \| 1\.0k \| 0 \| 0 \| 100 \| 0 \| 1\.1k \| \$0\.0123 \|/);
+    const cmp = compareReport({ label: "base", scores: [s], totals: t }, { label: "cur", scores: [s], totals: t });
+    assert.match(cmp, /\| Cost \(USD\) \| \$0\.0123 \| \$0\.0123 \| \$0 \|/);
+  });
+
   it("omits the usage section for old runs with no usage data", () => {
     const c: BenchCase = { id: "c", language: "ts", description: "", bugs: [] };
     const report = renderReport([scoreCase(c, [], opts)], totals([scoreCase(c, [], opts)]));

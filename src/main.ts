@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import * as YAML from "yaml";
-import { parseConfig, formatZodError, type OpenReviewConfig } from "./config.js";
+import { parseConfig, formatZodError, type OpenReviewConfig, type PricingConfig } from "./config.js";
 import { ZodError } from "zod";
 import { templateContextFor, resolveExtends, mergeConfigs, parseConfigLoose } from "./templates.js";
 import {
@@ -24,6 +24,9 @@ import {
   addUsage,
   cacheGroupKey,
   createTokenBudget,
+  createCostBudget,
+  costUsd,
+  formatUsd,
 } from "./providers.js";
 import {
   matchesAny, filterIgnored, dedupeFindings, applySuppression, combineVerdicts, combineBallots,
@@ -286,6 +289,8 @@ export type AgentSpend = {
   model: string;
   /** Null when the provider omitted usage: unknown spend, never zero. */
   usage: Usage;
+  /** USD pricing for this model, when configured (R6). */
+  pricing?: PricingConfig;
   seconds: number;
   attempts: number;
   startedAt: number;
@@ -303,11 +308,17 @@ export type AgentSpend = {
 export function summarizeUsage(records: AgentSpend[]): { modelsLine: string; agentsLine: string } {
   const byModel = new Map<
     string,
-    { In: number; Out: number; cacheRead: number; cacheWrite: number; reasoning: number; known: boolean; unknown: boolean; start: number; end: number }
+    {
+      In: number; Out: number; cacheRead: number; cacheWrite: number; reasoning: number;
+      cost: number; costKnown: boolean; costUnknown: boolean;
+      known: boolean; unknown: boolean; start: number; end: number;
+    }
   >();
   for (const u of records) {
     const e = byModel.get(u.model) ?? {
-      In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, known: false, unknown: false, start: u.startedAt, end: u.endedAt,
+      In: 0, Out: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+      cost: 0, costKnown: false, costUnknown: false,
+      known: false, unknown: false, start: u.startedAt, end: u.endedAt,
     };
     if (u.usage) {
       e.In += u.usage.in;
@@ -316,8 +327,16 @@ export function summarizeUsage(records: AgentSpend[]): { modelsLine: string; age
       e.cacheWrite += u.usage.cacheWrite ?? 0;
       e.reasoning += u.usage.reasoning ?? 0;
       e.known = true;
+      const c = costUsd(u.usage, u.pricing);
+      if (c !== null) {
+        e.cost += c;
+        e.costKnown = true;
+      } else {
+        e.costUnknown = true;
+      }
     } else {
       e.unknown = true;
+      if (u.pricing) e.costUnknown = true;
     }
     e.start = Math.min(e.start, u.startedAt);
     e.end = Math.max(e.end, u.endedAt);
@@ -337,11 +356,13 @@ export function summarizeUsage(records: AgentSpend[]): { modelsLine: string; age
         ? ` · cache ${formatTokens(e.cacheRead)} read/${formatTokens(e.cacheWrite)} write`
         : "";
       const reasoning = e.reasoning > 0 ? ` · reasoning ${formatTokens(e.reasoning)}` : "";
+      const cost = e.costKnown ? ` · ≈${formatUsd(e.cost)}${e.costUnknown ? "+" : ""}` : "";
       return (
         `${m} ${formatTokens(e.In)}/${formatTokens(e.Out)}${partial}` +
         (e.Out > 0 && elapsed >= 1 ? ` ${(e.Out / elapsed).toFixed(0)}t/s` : "") +
         cache +
-        reasoning
+        reasoning +
+        cost
       );
     })
     .join(" · ");
@@ -708,6 +729,7 @@ async function runAskFlow(opts: AskFlowOpts): Promise<void> {
       deadlineAt: opts.deadlineAt,
       runBudget: createTokenBudget(config.defaults.max_tokens_per_run),
       agentBudget: createTokenBudget(config.defaults.max_tokens_per_agent),
+      runCostBudget: createCostBudget(config.defaults.max_cost_usd),
       maxOutputTokens: config.defaults.max_output_tokens,
     });
     answer = r.text;
@@ -843,7 +865,9 @@ export async function run(): Promise<void> {
     const maxTokensPerRun = config.defaults.max_tokens_per_run ?? 1_000_000;
     const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
     const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
+    const maxCostUsd = config.defaults.max_cost_usd ?? 0;
     const runBudget = createTokenBudget(maxTokensPerRun);
+    const runCostBudget = createCostBudget(maxCostUsd);
     const deadlineAt = Date.now() + maxRuntimeS * 1000;
     logInfo(
       `Run budget: ${maxRuntimeS}s total (soft target ${latencyTargetS}s), ${maxConcurrency} agent(s) in flight per review, ` +
@@ -851,6 +875,7 @@ export async function run(): Promise<void> {
         `tokens ${maxTokensPerRun > 0 ? formatTokens(maxTokensPerRun) + " run" : "unlimited run"} / ` +
         `${maxTokensPerAgent > 0 ? formatTokens(maxTokensPerAgent) + " per agent" : "unlimited per agent"}, ` +
         `max output ${formatTokens(maxOutputTokens)}/call` +
+        (maxCostUsd > 0 ? `, USD budget $${maxCostUsd}` : "") +
         (config.reviews.length > 1
           ? `; projected worst case ~${Math.ceil(
               (config.reviews.length *
@@ -1215,6 +1240,7 @@ export async function run(): Promise<void> {
       type TaskResult = {
         findings: Finding[];
         usage: Usage;
+        pricing?: PricingConfig;
         seconds: number;
         attempts: number;
         startedAt: number;
@@ -1351,6 +1377,7 @@ export async function run(): Promise<void> {
           return {
             findings: [] as Finding[],
             usage: failed?.usageTotal ?? null,
+            pricing: p.pricing,
             seconds: failed?.seconds ?? 0,
             attempts: failed?.attempts ?? 1,
             startedAt: failed?.startedAt ?? now,
@@ -1406,6 +1433,7 @@ export async function run(): Promise<void> {
             agent: a.name,
             providerName: a.provider,
             model: last.model,
+            pricing: last.pricing,
             synthesis: isMain ? mergeSynthesisBatches(parts) : undefined,
             legs,
           };
@@ -1439,6 +1467,7 @@ export async function run(): Promise<void> {
                 cacheContext: flags.context,
                 runBudget,
                 agentBudget,
+                runCostBudget,
                 maxOutputTokens,
               });
             // Cross-review warm-once: first call for a shared prefix writes the
@@ -1452,6 +1481,7 @@ export async function run(): Promise<void> {
           const toTask = (result: Awaited<ReturnType<typeof callBatch>>): TaskResult => ({
             findings: result.findings,
             usage: result.usage,
+            pricing: result.legs?.[result.legs.length - 1]?.pricing ?? p.pricing,
             seconds: result.seconds,
             attempts: result.attempts,
             startedAt: result.startedAt,
@@ -1632,6 +1662,7 @@ export async function run(): Promise<void> {
                 deadlineAt,
                 runBudget,
                 agentBudget: createTokenBudget(maxTokensPerAgent),
+                runCostBudget,
                 maxOutputTokens: Math.min(maxOutputTokens, 1200),
               });
               if (r.attempts > 0 || r.usage) {
@@ -1639,6 +1670,7 @@ export async function run(): Promise<void> {
                   agent: `${review.id}:verifier`,
                   model: r.model,
                   usage: r.usage,
+                  pricing: providerDef.pricing,
                   seconds: r.seconds,
                   attempts: r.attempts,
                   startedAt: r.startedAt,
@@ -1805,6 +1837,7 @@ export async function run(): Promise<void> {
                       agent: r.agent,
                       model: l.model,
                       usage: l.usage,
+                      pricing: l.pricing,
                       seconds: l.seconds,
                       attempts: l.attempts,
                       startedAt: l.startedAt,
@@ -1816,6 +1849,7 @@ export async function run(): Promise<void> {
                     // (`opencode.flash`) have no top-level entry to look up (issue #67).
                     model: r.model,
                     usage: r.usage,
+                    pricing: r.pricing,
                     seconds: r.seconds,
                     attempts: r.attempts,
                     startedAt: r.startedAt,
@@ -1956,7 +1990,8 @@ export async function run(): Promise<void> {
     // (max(end) - min(start)), not the sum of per-call durations — with
     // concurrent agents the sum understates tok/s (two 60s calls of 1k tokens
     // each used to report 500 tok/s for 1k tokens in 60s).
-    const { modelsLine, agentsLine } = summarizeUsage(perReview.flatMap((r) => r.usage));
+    const spendRecords = perReview.flatMap((r) => r.usage);
+    const { modelsLine, agentsLine } = summarizeUsage(spendRecords);
     // Per-run footer extras: shared by update mode (appended to the sticky)
     // and append mode (inside the run's section) — issue #69.
     const extras: string[] = [];
@@ -2016,6 +2051,19 @@ export async function run(): Promise<void> {
           (maxTokensPerAgent > 0 ? ` · ${formatTokens(maxTokensPerAgent)}/agent max` : "") +
           ` · ${formatTokens(maxOutputTokens)}/call output max</sub>`
       );
+    }
+    const pricedCosts = spendRecords
+      .map((r) => costUsd(r.usage, r.pricing))
+      .filter((c): c is number => c !== null);
+    if (pricedCosts.length > 0) {
+      const totalCost = pricedCosts.reduce((a, b) => a + b, 0);
+      const partial = spendRecords.some((r) => r.usage !== null && !r.pricing);
+      const costLine =
+        `\n<sub>Cost: ≈${formatUsd(totalCost)}${partial ? "+" : ""} estimated` +
+        (runCostBudget ? ` / $${runCostBudget.limit} max` : "") +
+        `</sub>`;
+      extras.push(costLine);
+      logInfo(`Cost: ≈${formatUsd(totalCost)}${partial ? "+" : ""} estimated (priced calls)`);
     }
     const budgetExhausted = perReview.flatMap((r) => r.agents).filter((a) => a.outcome === "budget-exhausted");
     if (budgetExhausted.length > 0) {

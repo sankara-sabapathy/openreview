@@ -1,5 +1,5 @@
 import { SYNTH_SYSTEM, SYNTH_REMINDER, parseSynthesis, type Synthesis } from "./synthesis.js";
-import type { ProviderConfig, ProviderProtocol, OpenReviewConfig } from "./config.js";
+import type { ProviderConfig, ProviderProtocol, OpenReviewConfig, PricingConfig } from "./config.js";
 import { logInfo, logWarning, logDebug, redactHeaders } from "./logger.js";
 
 export type ResolvedKeys = {
@@ -312,6 +312,64 @@ export function addUsage(a: Usage, b: Usage): Usage {
  * reads/writes, so subtract them without ever going negative on odd gateways. */
 export function uncachedInput(u: TokenUsage): number {
   return Math.max(0, u.in - (u.cacheRead ?? 0) - (u.cacheWrite ?? 0));
+}
+
+/** Estimated USD cost for normalized usage at per-1M-token rates. Cache rates
+ * default to the ordinary input rate when not given. Null when unpriced. */
+export function costUsd(usage: Usage, pricing?: PricingConfig): number | null {
+  if (!usage || !pricing) return null;
+  const readRate = pricing.cache_read ?? pricing.input;
+  const writeRate = pricing.cache_write ?? pricing.input;
+  return (
+    (uncachedInput(usage) * pricing.input +
+      (usage.cacheRead ?? 0) * readRate +
+      (usage.cacheWrite ?? 0) * writeRate +
+      usage.out * pricing.output) /
+    1_000_000
+  );
+}
+
+export function formatUsd(x: number): string {
+  if (x === 0) return "$0";
+  if (x < 0.0001) return "<$0.0001";
+  if (x < 1) return `$${x.toFixed(4)}`;
+  return `$${x.toFixed(2)}`;
+}
+
+/** USD ledger for max_cost_usd (same reserve-before-call discipline as tokens). */
+export type CostBudget = { limit: number; spent: number; reserved: number };
+export function createCostBudget(limit?: number): CostBudget | undefined {
+  return typeof limit === "number" && Number.isFinite(limit) && limit > 0
+    ? { limit, spent: 0, reserved: 0 }
+    : undefined;
+}
+function remainingCost(b?: CostBudget): number {
+  return b ? Math.max(0, b.limit - b.spent - b.reserved) : Infinity;
+}
+function reserveCost(b: CostBudget | undefined, amount: number): boolean {
+  if (!b) return true;
+  if (b.limit - b.spent - b.reserved < amount - 1e-12) return false;
+  b.reserved += amount;
+  return true;
+}
+function releaseCost(b: CostBudget | undefined, amount: number): void {
+  if (b) b.reserved = Math.max(0, b.reserved - amount);
+}
+function chargeCost(b: CostBudget | undefined, amount: number): void {
+  if (b) b.spent += Math.max(0, amount);
+}
+
+/** Earned cost for an attempt; when a gateway omits usage, price the
+ * conservative token estimate instead of allowing free spend. */
+export function attemptCost(
+  usage: Usage | undefined,
+  pricing: PricingConfig | undefined,
+  estimatedInputTokens: number,
+  rawChars: number
+): number | null {
+  if (!pricing) return null;
+  const u: TokenUsage = usage ?? { in: estimatedInputTokens, out: Math.ceil(rawChars / 3) };
+  return costUsd(u, pricing);
 }
 
 function num(v: unknown): number | undefined {
@@ -885,6 +943,7 @@ export async function runAgent(opts: {
    * calls/retries/fallback legs, plus a per-call output ceiling. */
   runBudget?: TokenBudget;
   agentBudget?: TokenBudget;
+  runCostBudget?: CostBudget;
   maxOutputTokens?: number;
 }): Promise<AgentResult> {
   const synth = opts.priorFindings !== undefined;
@@ -975,6 +1034,7 @@ export async function runAgent(opts: {
   const promptText = prompt.system + "\n\n" + prompt.blocks.map((b) => b.text).join("\n\n");
   const estimatedInput = estimateTokens(promptText);
   const budgets = [opts.runBudget, opts.agentBudget];
+  const pricing = opts.provider.pricing;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // Re-check the deadline before EVERY attempt. A retry is a new HTTP call:
     // it must not start once the run budget is gone, or the run overruns
@@ -999,11 +1059,35 @@ export async function runAgent(opts: {
       lastError = "token budget exhausted";
       break;
     }
+    // USD budget pre-check (only when this model has pricing).
+    const estInputCost = pricing ? (estimatedInput * pricing.input) / 1_000_000 : 0;
+    if (opts.runCostBudget && pricing) {
+      const minOutCost = pricing.output / 1_000_000;
+      if (remainingCost(opts.runCostBudget) + 1e-12 < estInputCost + minOutCost) {
+        logWarning(
+          `Agent ${opts.agentName}: cost budget exhausted before attempt ${attempt} ` +
+            `(need ~$${(estInputCost + minOutCost).toFixed(4)}, $${remainingCost(opts.runCostBudget).toFixed(4)} left).`
+        );
+        if (attempt === 1) {
+          const now = Date.now();
+          return { findings: [], usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+        }
+        lastError = "cost budget exhausted";
+        break;
+      }
+    }
     reserveBudgets(budgets, estimatedInput);
+    reserveCost(opts.runCostBudget, estInputCost);
     const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
-    const effectiveMaxTokens = Number.isFinite(afterReserve)
+    const tokenCap = Number.isFinite(afterReserve)
       ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
       : configuredMaxTokens;
+    const costLeft = remainingCost(opts.runCostBudget);
+    const costCap =
+      pricing && pricing.output > 0 && Number.isFinite(costLeft)
+        ? Math.max(1, Math.floor((costLeft / pricing.output) * 1_000_000))
+        : configuredMaxTokens;
+    const effectiveMaxTokens = Math.min(tokenCap, costCap);
     attemptsMade = attempt;
     const timeoutMs =
       opts.deadlineAt === undefined
@@ -1052,11 +1136,15 @@ export async function runAgent(opts: {
       // Release the input reservation and charge actual spend. When a provider
       // omits usage, charge a conservative estimate so budgets cannot be
       // bypassed by gateways that never report tokens.
+      const rawChars = String(raw || "").length;
       const charged = attemptUsage
         ? attemptUsage.in + attemptUsage.out
-        : estimatedInput + Math.ceil(String(raw || "").length / 3);
+        : estimatedInput + Math.ceil(rawChars / 3);
       releaseBudgets(budgets, estimatedInput);
       chargeBudgets(budgets, charged);
+      const attemptUsd = attemptCost(attemptUsage, pricing, estimatedInput, rawChars);
+      releaseCost(opts.runCostBudget, estInputCost);
+      if (attemptUsd !== null) chargeCost(opts.runCostBudget, attemptUsd);
     }
     // With a fallback model waiting, a retired/unknown/out-of-quota model is
     // not worth retrying even when the gateway reports it as a 5xx: hand over
@@ -1172,6 +1260,8 @@ export type ModelLeg = {
   attempts: number;
   startedAt: number;
   endedAt: number;
+  /** Pricing for this model (R6), used for cost reporting/budgets. */
+  pricing?: PricingConfig;
   /** Why this model was left for the next one; absent on the answering leg. */
   error?: string;
 };
@@ -1246,7 +1336,7 @@ export async function runAgentWithFallback(
       const r = await run({ ...opts, provider: p, failFastOnModelError: i + 1 < chain.length });
       legs.push({
         model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
-        startedAt: r.startedAt, endedAt: r.endedAt,
+        startedAt: r.startedAt, endedAt: r.endedAt, pricing: p.pricing,
       });
       return { ...r, model: p.model, legs };
     } catch (e) {
@@ -1255,6 +1345,7 @@ export async function runAgentWithFallback(
       const now = Date.now();
       legs.push({
         model: p.model,
+        pricing: p.pricing,
         usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
         seconds: failed?.seconds ?? 0,
         attempts: failed?.attempts ?? 1,
@@ -1305,6 +1396,7 @@ export async function runTextAgent(opts: {
   deadlineAt?: number;
   runBudget?: TokenBudget;
   agentBudget?: TokenBudget;
+  runCostBudget?: CostBudget;
   maxOutputTokens?: number;
 }): Promise<TextAgentResult> {
   const rp = resolveProvider(opts.provider, opts.keys, process.env as any, opts.sessionId);
@@ -1329,6 +1421,7 @@ export async function runTextAgent(opts: {
   const prompt: PromptParts = { system: opts.system, blocks: [{ text: opts.user }] };
   const estimatedInput = estimateTokens(`${opts.system}\n\n${opts.user}`);
   const budgets = [opts.runBudget, opts.agentBudget];
+  const pricing = opts.provider.pricing;
   let spent: Usage = null;
   let raw = "";
   let lastError = "";
@@ -1353,11 +1446,34 @@ export async function runTextAgent(opts: {
       lastError = "token budget exhausted";
       break;
     }
+    const estInputCost = pricing ? (estimatedInput * pricing.input) / 1_000_000 : 0;
+    if (opts.runCostBudget && pricing) {
+      const minOutCost = pricing.output / 1_000_000;
+      if (remainingCost(opts.runCostBudget) + 1e-12 < estInputCost + minOutCost) {
+        logWarning(
+          `Agent ${opts.agentName}: cost budget exhausted before attempt ${attempt} ` +
+            `(need ~$${(estInputCost + minOutCost).toFixed(4)}, $${remainingCost(opts.runCostBudget).toFixed(4)} left).`
+        );
+        if (attempt === 1) {
+          const now = Date.now();
+          return { text: "", usage: null, seconds: 0, attempts: 0, startedAt: now, endedAt: now, outcome: "budget-exhausted" };
+        }
+        lastError = "cost budget exhausted";
+        break;
+      }
+    }
     reserveBudgets(budgets, estimatedInput);
+    reserveCost(opts.runCostBudget, estInputCost);
     const afterReserve = Math.min(remainingBudget(opts.runBudget), remainingBudget(opts.agentBudget));
-    const effectiveMaxTokens = Number.isFinite(afterReserve)
+    const tokenCap = Number.isFinite(afterReserve)
       ? Math.max(1, Math.min(configuredMaxTokens, Math.floor(afterReserve)))
       : configuredMaxTokens;
+    const costLeft = remainingCost(opts.runCostBudget);
+    const costCap =
+      pricing && pricing.output > 0 && Number.isFinite(costLeft)
+        ? Math.max(1, Math.floor((costLeft / pricing.output) * 1_000_000))
+        : configuredMaxTokens;
+    const effectiveMaxTokens = Math.min(tokenCap, costCap);
     attemptsMade = attempt;
     const timeoutMs =
       opts.deadlineAt === undefined
@@ -1387,11 +1503,15 @@ export async function runTextAgent(opts: {
       lastError = (e as Error).message;
       raw = "";
     } finally {
+      const rawChars = String(raw || "").length;
       const charged = attemptUsage
         ? attemptUsage.in + attemptUsage.out
-        : estimatedInput + Math.ceil(String(raw || "").length / 3);
+        : estimatedInput + Math.ceil(rawChars / 3);
       releaseBudgets(budgets, estimatedInput);
       chargeBudgets(budgets, charged);
+      const attemptUsd = attemptCost(attemptUsage, pricing, estimatedInput, rawChars);
+      releaseCost(opts.runCostBudget, estInputCost);
+      if (attemptUsd !== null) chargeCost(opts.runCostBudget, attemptUsd);
     }
     if (attempt < maxAttempts && isRetryableError(lastError)) {
       if (lastError.startsWith("empty content")) {
@@ -1435,7 +1555,7 @@ export async function runTextAgentWithFallback(
       const r = await run({ ...opts, provider: p });
       legs.push({
         model: p.model, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
-        startedAt: r.startedAt, endedAt: r.endedAt,
+        startedAt: r.startedAt, endedAt: r.endedAt, pricing: p.pricing,
       });
       return { ...r, model: p.model, legs };
     } catch (e) {
@@ -1444,6 +1564,7 @@ export async function runTextAgentWithFallback(
       const now = Date.now();
       legs.push({
         model: p.model,
+        pricing: p.pricing,
         usage: failed?.usageTotal ? { ...failed.usageTotal } : null,
         seconds: failed?.seconds ?? 0,
         attempts: failed?.attempts ?? 1,

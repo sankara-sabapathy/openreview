@@ -18,7 +18,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { type OpenReviewConfig } from "./config.js";
+import { type OpenReviewConfig, type PricingConfig } from "./config.js";
 import {
   resolveKeysFromEnv,
   runAgentWithFallback,
@@ -29,6 +29,8 @@ import {
   addUsage,
   cacheGroupKey,
   createTokenBudget,
+  createCostBudget,
+  costUsd,
   type Finding,
   type AgentOutcome,
   type Usage,
@@ -58,6 +60,7 @@ type AgentRecord = {
   seconds: number;
   attempts: number;
   usage: Usage;
+  pricing?: PricingConfig;
   error?: string;
 };
 type CaseRun = { id: string; findings: Finding[]; agents: AgentRecord[]; usage: Usage; wallSeconds?: number };
@@ -103,6 +106,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
   const deadlineAt = Date.now() + (config.defaults.max_runtime_s ?? 1200) * 1000;
   // Fresh ledgers per benchmark case: each case is an independent review run.
   const runBudget = createTokenBudget(config.defaults.max_tokens_per_run);
+  const runCostBudget = createCostBudget(config.defaults.max_cost_usd);
   const maxTokensPerAgent = config.defaults.max_tokens_per_agent ?? 250_000;
   const maxOutputTokens = config.defaults.max_output_tokens ?? 16000;
   const findings: Finding[] = [];
@@ -198,7 +202,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             contextBlock: priorFindings !== undefined ? undefined : scope.contextBlock, deadlineAt,
             priorFindings, suggestFixes: review.suggest_fixes ?? true,
             cacheDiff: flags.diff, cacheContext: flags.context,
-            runBudget, agentBudget, maxOutputTokens,
+            runBudget, agentBudget, runCostBudget, maxOutputTokens,
           });
           return {
             findings: r.findings, usage: r.usage, seconds: r.seconds, attempts: r.attempts,
@@ -271,13 +275,14 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
             deadlineAt,
             runBudget,
             agentBudget: createTokenBudget(maxTokensPerAgent),
+            runCostBudget,
             maxOutputTokens: Math.min(maxOutputTokens, 1200),
           });
           if (r.attempts > 0 || r.usage) {
             agents.push({
               review: review.id, agent: `${review.id}:verifier`, provider: review.main.provider,
               model: r.model, role: "verifier", synthesis: false, outcome: r.outcome,
-              seconds: r.seconds, attempts: r.attempts, usage: r.usage,
+              seconds: r.seconds, attempts: r.attempts, usage: r.usage, pricing: provider.pricing,
             });
           }
           if (r.outcome === "ok" && r.text.trim()) {
@@ -298,6 +303,7 @@ async function reviewCase(config: OpenReviewConfig, caseDir: string, id: string,
         role: i === 0 ? "main" as const : "subagent" as const,
         synthesis: synthesize && i === 0 && results[0]?.synthesis !== undefined,
         outcome: r.outcome, seconds: r.seconds, attempts: r.attempts, usage: r.usage,
+        pricing: providerFor(a).pricing,
         ...(r.error ? { error: r.error } : {}),
       };
     }));
@@ -328,7 +334,15 @@ function score(
     const sc = scoreCase(c, r.findings, opts);
     const usages = r.agents.map((a) => (a as AgentRecord).usage ?? null);
     const tokens = usages.reduce<Usage>((sum, u) => addUsage(sum, u), null);
-    const usage: CaseUsage = { calls: r.agents.length, known: usages.filter((u) => u !== null).length, tokens };
+    const priced = r.agents
+      .map((a) => costUsd((a as AgentRecord).usage ?? null, (a as AgentRecord).pricing))
+      .filter((c): c is number => c !== null);
+    const usage: CaseUsage = {
+      calls: r.agents.length,
+      known: usages.filter((u) => u !== null).length,
+      tokens,
+      ...(priced.length > 0 ? { costUsd: priced.reduce((a, b) => a + b, 0) } : {}),
+    };
     sc.usage = usage;
     const callTimes = r.agents
       .map((a) => (a as AgentRecord).seconds)
