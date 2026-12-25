@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { summarizeFeedback, renderFeedbackSummary, parseMemorySuppressions, type FeedbackItem } from "./feedback.js";
+import { summarizeFeedback, renderFeedbackSummary, parseMemorySuppressions, rollupFeedback, renderFeedbackRollup, type FeedbackItem } from "./feedback.js";
 
 describe("feedback rollup and repo memory (R4)", () => {
   const items: FeedbackItem[] = [
@@ -45,6 +45,43 @@ describe("feedback rollup and repo memory (R4)", () => {
     assert.equal(s.acceptanceRate, null);
     assert.deepEqual(s.suggestedSuppress, []);
     assert.match(renderFeedbackSummary(s), /acceptance n\/a/);
+  });
+
+  it("rolls up feedback outputs across runs/wrappers and counts suggestions once per run", () => {
+    const rollup = rollupFeedback([
+      { feedback: { reactions: 4, positive: 3, negative: 1, byReaction: { "+1": 3, "-1": 1 }, replies: 2, inline: 2, suggestedSuppress: ["^a.ts noise", "^a.ts noise"] } },
+      [{ reactions: 2, positive: 1, negative: 1, byReaction: { confused: 1, "+1": 1 }, replies: 1, inline: 1, suggestedSuppress: ["^a.ts noise", "^b.ts other"] }],
+      { notFeedback: true },
+      "garbage",
+      42,
+    ]);
+    assert.equal(rollup.runs, 2);
+    assert.equal(rollup.runsWithSignals, 2);
+    assert.equal(rollup.reactions, 6);
+    assert.equal(rollup.positive, 4);
+    assert.equal(rollup.negative, 2);
+    assert.equal(rollup.acceptanceRate, 4 / 6);
+    assert.equal(rollup.replies, 3);
+    assert.equal(rollup.inline, 3);
+    assert.deepEqual(rollup.byReaction, { "+1": 4, "-1": 1, confused: 1 });
+    assert.deepEqual(rollup.suggestedSuppress, [
+      { pattern: "^a.ts noise", runs: 2 },
+      { pattern: "^b.ts other", runs: 1 },
+    ]);
+    const md = renderFeedbackRollup(rollup);
+    assert.match(md, /### OpenReview feedback rollup/);
+    assert.match(md, /Runs: 2 \(2 with signals\)/);
+    assert.match(md, /acceptance 66\.7%/);
+    assert.match(md, /\| \+1 \| 4 \|/);
+    assert.match(md, /advisory/);
+    assert.match(md, /\| `\^a\.ts noise` \| 2 \|/);
+  });
+
+  it("rolls up empty feedback safely", () => {
+    const r = rollupFeedback([]);
+    assert.equal(r.runs, 0);
+    assert.equal(r.acceptanceRate, null);
+    assert.match(renderFeedbackRollup(r), /Runs: 0/);
   });
 
   it("parses only valid suppress regexes from memory YAML", () => {

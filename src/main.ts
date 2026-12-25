@@ -671,6 +671,7 @@ async function publishFeedbackSummary(signals: Awaited<ReturnType<typeof collect
     reactions: summary.reactions,
     positive: summary.positive,
     negative: summary.negative,
+    byReaction: summary.byReaction,
     acceptanceRate: summary.acceptanceRate,
     replies: summary.replies,
     inline: summary.inline.length,
