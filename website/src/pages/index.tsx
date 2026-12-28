@@ -39,14 +39,14 @@ type Cell = "yes" | "no" | "soon" | string;
 const COMPARISON: { feature: string; cells: Cell[] }[] = [
   { feature: "Price", cells: ["$0 forever (MIT)", "from $24/dev/mo", "from $30/seat/mo", "Copilot plan required"] },
   { feature: "Open source", cells: ["yes", "no", "no", "no"] },
-  { feature: "Bring your own key — any model", cells: ["yes", "no", "no", "no"] },
+  { feature: "Bring your own key — any model", cells: ["yes", "Self-hosted Enterprise only", "no", "no"] },
   { feature: "Multiple providers in one review", cells: ["yes", "no", "no", "no"] },
   { feature: "Claude subscription login (no API key)", cells: ["yes", "no", "no", "no"] },
   { feature: "Shareable review templates", cells: ["yes", "no", "no", "no"] },
-  { feature: "Self-host anywhere (incl. own runners)", cells: ["yes", "no", "no", "no"] },
+  { feature: "Self-host anywhere (incl. own runners)", cells: ["yes", "Enterprise, 500+ seats", "no", "no"] },
   { feature: "PR summaries & walkthroughs", cells: ["soon", "yes", "no", "no"] },
   { feature: "One-click / agent fix handoff", cells: ["soon", "yes", "yes", "yes"] },
-  { feature: "Whole-codebase graph context", cells: ["soon", "no", "yes", "no"] },
+  { feature: "Whole-codebase graph context", cells: ["soon", "yes", "yes", "no"] },
 ];
 
 const ROADMAP = [
